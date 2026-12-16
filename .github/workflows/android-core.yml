@@ -1,0 +1,85 @@
+name: Android core
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-core
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync fork with upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/AFK-in-RL/yamabiko.git
+          git fetch upstream main
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Merge conflict syncing upstream/main; resolve manually, not force-pushing."
+            git merge --abort || true
+            exit 1
+          fi
+          git push origin HEAD:main
+
+      - name: Compute release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT="$(git rev-parse --short=7 HEAD)"
+          TAG="android-$(date -u +%Y%m%d)-${SHORT}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "yamabiko=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists, skipping build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.meta.outputs.skip != 'true'
+        with:
+          go-version: "1.27.3"
+
+      - name: Build Android arm64 core
+        if: steps.meta.outputs.skip != 'true'
+        id: build
+        run: |
+          git clone --depth 1 https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+          echo "tsubasa=$(git -C ../tsubasa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          mkdir -p cmd/yamabiko-proxy
+          cp android/yamabiko-proxy/main.go cmd/yamabiko-proxy/main.go
+          go mod edit -replace github.com/AFK-in-RL/tsubasa=../tsubasa
+          go mod tidy
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags="-s -w" \
+            -o yamabiko-android-arm64 ./cmd/yamabiko-proxy
+          file yamabiko-android-arm64
+          ls -lh yamabiko-android-arm64
+
+      - name: Publish release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.meta.outputs.tag }}" \
+            yamabiko-android-arm64 \
+            --title "Android core ${{ steps.meta.outputs.tag }}" \
+            --notes "yamabiko ${{ steps.meta.outputs.yamabiko }}
+          tsubasa ${{ steps.build.outputs.tsubasa }}
+
+          Android arm64 tunnel core for the Tsubasa Core app.
+          Usage: yamabiko-android-arm64 <config.toml>"
