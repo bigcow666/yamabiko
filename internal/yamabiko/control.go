@@ -231,6 +231,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		_ = enc.Encode(v)
 	}
 	mux := http.NewServeMux()
+	registerUpdateSocks(mux, context.Background())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if !requireGET(w, r) {
 			return

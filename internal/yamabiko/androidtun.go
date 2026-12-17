@@ -185,7 +185,19 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		}
 	}
 
+	// Temporary SOCKS for the app's own updates (excluded from the TUN):
+	// opened on demand via the control plane, closed when done.
+	updSocks := newUpdateSocks(client)
+	updateSocksHook = updSocks
+	defer func() {
+		updSocks.closeAll()
+		if updateSocksHook == updSocks {
+			updateSocksHook = nil
+		}
+	}()
+
 	cleanup := func() {
+		updSocks.closeAll()
 		stop()
 		if w, ok := client.(interface{ Wait() }); ok {
 			w.Wait()
