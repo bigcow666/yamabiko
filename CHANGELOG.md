@@ -32,10 +32,10 @@ server of any release candidate works with it.
   fetch through the proxy with its time and rate, the log, and a report to
   paste into an issue, with the password, the keys and every address left
   out. It is a proxy on the phone itself, not a VPN: what is pointed at it
-  goes through the tunnel, the rest does not. The release carries the
-  application unsigned, for a developer identity to sign; `mobile/README.md`
-  says how to put it on a phone, what has been checked and what has not.
-  Reports are what it is out for.
+  goes through the tunnel, the rest does not. The release carried the
+  application unsigned until the package of *Added after the tag* took its
+  place; `mobile/README.md` says how to put it on a phone, what has been
+  checked and what has not.
 
 ### Fixed
 
@@ -57,6 +57,24 @@ server of any release candidate works with it.
   say what was run and what was not. The release's macOS archives are
   built from the commit that has it. `go install` of the tag
   `v1.0.0-rc.2.5` builds the proxy mode alone on a Mac.
+- **iOS as a VPN: written and compiled, not run.** `mobile/vpn` is yamabiko
+  as the system's VPN service on iOS, an application and its packet tunnel
+  extension, so that every application's traffic goes through the tunnel
+  and goes on when the application is not in front. Under it is the adapter
+  mode over an adapter the system owns (`yamabiko.RunTunnel`): the same
+  tunnel, names, streams and lanes, with no call that changes the system.
+  What a desktop does with routes is done per packet: the system is asked
+  to keep the direct networks outside the adapter, and what arrives for one
+  all the same is sent out by the client itself (`route.split = "client"`
+  takes everything in from the start). The core is tested on a desktop, and
+  the build compiles the application and its extension. **Nothing has run
+  on a phone**, and signing it needs membership of the Apple Developer
+  Program: a free Apple ID is not given the capability. The release page
+  carries it unsigned (`yamabiko-vpn-unsigned.ipa`) in place of the trial
+  application's package, which is no longer offered there: a proxy inside
+  one application was of no use to the others on the phone. Its source
+  stays in `mobile/trial`, where the build runs it in a simulator.
+  `mobile/vpn/README.md` says what is checked and what is not.
 
 ## 1.0.0-rc.2.1 — 2026-12-15
 

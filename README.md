@@ -338,10 +338,13 @@ on that lane left by the new one.
   gateway and no routing by application. The macOS archives of
   1.0.0-rc.2.5 were added after its tag, from the commit that has the
   adapter; `go install` of that tag builds the proxy mode alone on a Mac.
-- **iOS is a preview; Android is not there.** On iOS there is the proxy
-  alone, in a trial application to sign and install yourself (`mobile/`, and
-  its README): no adapter, so what is pointed at the proxy goes through the
-  tunnel and the rest does not.
+- **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
+  the system's VPN service on iOS: the adapter mode over an adapter the
+  system owns. Its core is tested on a desktop and the build compiles the
+  application, but it has run on no phone; a release carries it unsigned,
+  for the holder of an Apple Developer Program membership to sign.
+  `mobile/trial` is the proxy alone inside one application, which the build
+  runs in a simulator. See `mobile/vpn/README.md`.
 
 ## Build
 

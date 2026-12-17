@@ -1,8 +1,8 @@
 # yamabiko as a VPN on iOS
 
-**State: written, and not run.** The Go side is tested on a desktop (below).
-The Swift side has been compiled by nobody who wrote it: there is no Mac
-here, and the continuous build compiles it without signing. Nothing in this
+**State: written and compiled, and not run.** The Go side is tested on a
+desktop (below). The Swift side is compiled and linked, unsigned, by the
+continuous build, which is the only Mac it has met. Nothing in this
 directory has run on a phone, or in a simulator, which has no VPN services.
 Take it as source to build from and to correct, not as an application.
 
@@ -75,9 +75,13 @@ without a port. The second makes the calls the extension makes, in its
 order. `GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the
 Swift is written against the header gobind generates from package `mobile`.
 
+The continuous build (the `mac` workflow) compiles the application and the
+extension for a phone without signing them, and keeps the result as
+`yamabiko-vpn-unsigned.ipa`. That shows the Swift compiles and links against
+the framework, and nothing more.
+
 Not checked by anyone:
 
-- that the Swift compiles, until the continuous build has compiled it;
 - anything on a device: the VPN configuration being installed, packets
   flowing, the excluded routes being taken, memory under the system's
   allowance, sleep and wake, a change of network, battery;
@@ -117,6 +121,12 @@ To compile without signing, as the continuous build does:
 
     xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN \
       -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
+
+The unsigned package from that build is on the release page
+(`yamabiko-vpn-unsigned.ipa`). It is for the holder of a membership to
+sign: with identifiers of their own on the application and its extension,
+and a profile for each that carries the Network Extensions entitlement.
+Unsigned, a phone does not install it.
 
 ## The configuration
 
