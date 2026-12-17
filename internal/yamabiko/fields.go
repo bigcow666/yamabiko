@@ -54,13 +54,10 @@ type cfgFields struct {
 	// must stay apart on the way through the form.
 	RouteIPv6 string   `json:"route_ipv6"`
 	DNS       []string `json:"dns"`
-	// RouteSplit is route.split, read where the adapter is the system's;
-	// absent stays absent.
-	RouteSplit string `json:"route_split,omitempty"`
-	Control    string `json:"control"`
-	Metrics    string `json:"metrics"`
-	Reorder    bool   `json:"reorder"`
-	Paths      int    `json:"paths"`
+	Control   string   `json:"control"`
+	Metrics   string   `json:"metrics"`
+	Reorder   bool     `json:"reorder"`
+	Paths     int      `json:"paths"`
 	// Per-app routing (model B). AppsEnabled turns the per-flow router on;
 	// AppsSmartDNS is the overseas resolver smart-bucket DNS is steered to. The
 	// three buckets hold exe names: direct = bypass tunnel; smart = overseas DNS
@@ -95,6 +92,10 @@ type cfgFields struct {
 	// [gateway]: absent stays absent.
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
+	// [android]: the Android TUN split; absent stays absent, so the
+	// defaults (split, no direct-domains file) hold.
+	AndroidMode    string   `json:"android_mode,omitempty"`
+	AndroidDomains string   `json:"android_direct_domains,omitempty"`
 	SubURL         string   `json:"sub_url"`
 	SubUpdated     string   `json:"sub_updated"`
 	SubNodes       []string `json:"sub_nodes"`
@@ -147,7 +148,6 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     d.Strs("route.rules"),
 		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
-		RouteSplit:     d.Str("route.split", ""),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
@@ -171,6 +171,8 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		SocksNoKey:     strsField(d, "socks.no-key"),
 		GatewayEnabled: boolField(d, "gateway.enabled"),
 		GatewayLAN:     strsField(d, "gateway.lan"),
+		AndroidMode:    d.Str("android.mode", ""),
+		AndroidDomains: d.Str("android.direct-domains", ""),
 		SubURL:         d.Str("subscription.url", ""),
 		SubUpdated:     d.Str("subscription.updated", ""),
 		SubNodes:       d.Strs("subscription.nodes"),
@@ -305,9 +307,6 @@ func composeTOML(f cfgFields, password string) string {
 	if v := strings.TrimSpace(f.RouteIPv6); v != "" {
 		fmt.Fprintf(&b, "ipv6 = %s\n", q(v))
 	}
-	if v := strings.TrimSpace(f.RouteSplit); v != "" {
-		fmt.Fprintf(&b, "split = %s\n", q(v))
-	}
 	smartDNS := f.AppsSmartDNS
 	if smartDNS == "" {
 		smartDNS = "1.1.1.1"
@@ -363,6 +362,15 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if f.GatewayLAN != nil {
 			fmt.Fprintf(&b, "lan = %s\n", arr(f.GatewayLAN))
+		}
+	}
+	if strings.TrimSpace(f.AndroidMode) != "" || strings.TrimSpace(f.AndroidDomains) != "" {
+		b.WriteString("\n[android]\n")
+		if v := strings.TrimSpace(f.AndroidMode); v != "" {
+			fmt.Fprintf(&b, "mode = %s\n", q(v))
+		}
+		if v := strings.TrimSpace(f.AndroidDomains); v != "" {
+			fmt.Fprintf(&b, "direct-domains = %s\n", q(v))
 		}
 	}
 	if len(f.Lanes) > 0 {

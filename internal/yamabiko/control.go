@@ -108,13 +108,18 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 
 // pathsJSON is the status entry for a session with several paths: for each,
 // whether this end sends the session's traffic on it, and the loss and round
-// trip it has measured there. loss is absent until there is a figure.
+// trip it has measured there. loss (of what this end sent) and recv_loss (of
+// what arrived, stream packets included) are absent until there is a figure.
 func pathsJSON(paths []link.PathStat) []map[string]any {
 	out := make([]map[string]any, len(paths))
 	for i, p := range paths {
 		e := map[string]any{"id": p.ID, "active": p.Active, "dead": p.Dead, "rtt_ms": p.MinRTT.Milliseconds(), "sent": p.Sent, "received": p.Recv}
 		if p.Known {
 			e["loss"] = p.Loss
+			e["loss_samples"] = p.LossSamples
+		}
+		if p.RecvKnown {
+			e["recv_loss"] = p.RecvLoss
 		}
 		out[i] = e
 	}
@@ -130,31 +135,6 @@ func runControl(addr string, cli relay.Transport, exits []string, cfgPath string
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{
-		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("yamabiko: control server stopped: %v", err)
-		}
-	}()
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}, nil
-}
-
-// newControl is the control plane without its listener: what answers the
-// requests. A run with no address to listen on -- inside a phone's VPN
-// service, where another application could reach a local port -- asks it
-// directly (Tunnel.Control).
-func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) http.Handler {
 	var configMu sync.Mutex // serializes config read-modify-write operations
 	status := func() map[string]any {
 		i := cli.ActiveServer()
@@ -778,7 +758,24 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 	})
 
-	return localGuard(mux)
+	srv := &http.Server{
+		Handler:           localGuard(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("yamabiko: control server stopped: %v", err)
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
 }
 
 func decodeJSONStrict(b []byte, dst any) error {

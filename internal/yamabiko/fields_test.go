@@ -341,7 +341,6 @@ china-direct = true
 direct = ["192.0.2.0/24"]
 rules = ["suffix,example.com,direct"]
 ipv6 = "direct"
-split = "client"
 [apps]
 enabled = true
 smart-dns = "1.1.1.1"
@@ -365,6 +364,9 @@ no-key = ["192.168.1.50"]
 [gateway]
 enabled = false
 lan = ["192.168.1.0/24"]
+[android]
+mode = "global"
+direct-domains = "/data/direct-domains.txt"
 [socks-keys]
 phone = "`+key+`"
 [subscription]

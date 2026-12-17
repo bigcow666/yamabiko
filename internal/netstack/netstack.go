@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -44,7 +45,14 @@ const maxMTU = 65535
 // never signals EOF, so without this every direct UDP flow (DNS, QUIC) would leak
 // its two copy goroutines, gVisor endpoint and bound socket forever. Live flows
 // (QUIC keepalives etc.) reset the timer on each packet.
-const udpRelayIdle = 60 * time.Second
+//
+// Five minutes, not one: long-lived UDP sessions that speak rarely (calls on
+// hold, games, push channels) were reaped at sixty seconds of silence and had
+// to reconnect. The cost is holding each silent flow longer — two goroutines,
+// a gVisor endpoint, a bound socket and two 16 KiB copy buffers — bounded by
+// how many distinct flows start inside the window; DNS churn is the bulk of
+// it and each held flow is tens of kilobytes, not megabytes.
+const udpRelayIdle = 5 * time.Minute
 
 // Dialer opens the real outbound connection for a terminated direct flow. The
 // production dialer pins the socket to the physical NIC so it bypasses the TUN;
@@ -72,6 +80,7 @@ type Engine struct {
 	mu        sync.Mutex // serializes relay registration with Close
 	relays    sync.WaitGroup
 	closeOnce sync.Once
+	connLog   atomic.Pointer[connLogger] // nil: no per-connection logging
 
 	cTCP, cUDP, cDialFail atomic.Uint64
 }
@@ -222,13 +231,23 @@ func (e *Engine) relay(network string, app net.Conn, dst string) {
 	e.mu.Unlock()
 	defer e.relays.Done()
 	defer app.Close()
+	// A panic in one flow's relay must not take the whole core (and, on
+	// Android, the :tun process) down with it: log it and drop the flow.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[conn] relay panic 已兜底 %s %s: %v", network, dst, r)
+		}
+	}()
 	stopApp := context.AfterFunc(e.ctx, func() { _ = app.Close() })
 	defer stopApp()
+	cl := e.connLog.Load()
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(e.ctx, e.dialTO)
 	remote, err := e.dialer.DialContext(ctx, network, dst)
 	cancel()
 	if err != nil {
 		e.cDialFail.Add(1)
+		cl.dialFailed(network, dst, err)
 		return
 	}
 	defer remote.Close()
@@ -239,26 +258,70 @@ func (e *Engine) relay(network string, app net.Conn, dst string) {
 	} else {
 		e.cTCP.Add(1)
 	}
+	cl.established(network, dst)
 	idle := time.Duration(0)
 	if network == "udp" {
 		idle = udpRelayIdle
 	}
-	splice(app, remote, idle)
+	r := spliceStats(app, remote, idle)
+	cl.closed(network, dst, started, r, e.ctx.Err() != nil)
+}
+
+// spliceResult is one spliced flow's outcome, for the connection log:
+// bytes each way, which side finished first and with what, and when the
+// last byte crossed (a UDP flow reaped after five silent minutes lived
+// only until its last packet).
+type spliceResult struct {
+	up, down        int64 // app->remote, remote->app
+	firstFromRemote bool
+	firstErr        error
+	lastActive      time.Time
 }
 
 // splice copies bytes in both directions until either side closes. When idle > 0
 // (UDP) each direction uses an idle read deadline so a quiet flow is reaped, since
 // UDP never signals EOF on its own; TCP (idle == 0) relies on EOF/CloseWrite.
-func splice(a, b net.Conn, idle time.Duration) {
-	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
-		if idle > 0 {
-			copyIdle(dst, src, idle)
-		} else {
-			if _, err := io.Copy(dst, src); err != nil {
+// TCP has no idle timeout here: a silent long-lived connection stays up until
+// a side closes it or the engine stops.
+func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle) }
+
+func spliceStats(a, b net.Conn, idle time.Duration) spliceResult {
+	type dirResult struct {
+		fromRemote bool
+		bytes      int64
+		err        error
+		lastActive time.Time
+	}
+	done := make(chan dirResult, 2)
+	// Shared last-activity for the UDP idle reap: a flow is silent only
+	// when BOTH directions are. Per-direction deadlines alone reaped a
+	// flow whose application side said nothing for udpRelayIdle while
+	// the far end was still streaming down.
+	var sharedActive atomic.Int64
+	sharedActive.Store(time.Now().UnixNano())
+	cp := func(dst, src net.Conn, fromRemote bool) {
+		var n int64
+		var err error
+		var last time.Time
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[conn] splice panic 已兜底: %v", r)
 				_ = a.Close()
 				_ = b.Close()
-				done <- struct{}{}
+				done <- dirResult{fromRemote, n, fmt.Errorf("panic: %v", r), last}
+			}
+		}()
+		if idle > 0 {
+			n, err, last = copyIdleStats(dst, src, idle, &sharedActive)
+		} else {
+			n, err = io.Copy(dst, src)
+			if n > 0 {
+				last = time.Now()
+			}
+			if err != nil {
+				_ = a.Close()
+				_ = b.Close()
+				done <- dirResult{fromRemote, n, err, last}
 				return
 			}
 		}
@@ -268,29 +331,63 @@ func splice(a, b net.Conn, idle time.Duration) {
 		} else {
 			_ = dst.Close()
 		}
-		done <- struct{}{}
+		done <- dirResult{fromRemote, n, err, last}
 	}
-	go cp(a, b)
-	go cp(b, a)
-	<-done
-	<-done
+	go cp(a, b, true)  // remote -> app
+	go cp(b, a, false) // app -> remote
+	first := <-done
+	second := <-done
+	r := spliceResult{firstFromRemote: first.fromRemote, firstErr: first.err}
+	for _, d := range []dirResult{first, second} {
+		if d.fromRemote {
+			r.down = d.bytes
+		} else {
+			r.up = d.bytes
+		}
+		if d.lastActive.After(r.lastActive) {
+			r.lastActive = d.lastActive
+		}
+	}
+	return r
 }
 
 // copyIdle copies src->dst, resetting an idle read deadline before each read so a
 // flow that goes silent for idle is torn down (the caller then closes dst, which
 // unblocks the opposite direction). One datagram per Read preserves UDP boundaries.
 func copyIdle(dst, src net.Conn, idle time.Duration) {
-	buf := make([]byte, 64*1024)
+	var shared atomic.Int64
+	shared.Store(time.Now().UnixNano())
+	copyIdleStats(dst, src, idle, &shared)
+}
+
+// sharedActive is the flow's last-activity instant across both
+// directions: this direction's read deadline firing is a reap only when
+// the other direction has also been silent for idle; otherwise the
+// deadline extends to sharedActive+idle and the flow lives.
+func copyIdleStats(dst, src net.Conn, idle time.Duration, sharedActive *atomic.Int64) (total int64, err error, lastActive time.Time) {
+	// 16 KiB, not 64: silent flows are now held for udpRelayIdle (five
+	// minutes), and two of these buffers ride every held flow. A datagram
+	// larger than the buffer is truncated by the read; through a 1380-MTU
+	// TUN and ordinary path MTUs that does not occur in practice.
+	buf := make([]byte, 16*1024)
 	for {
 		_ = src.SetReadDeadline(time.Now().Add(idle))
-		n, err := src.Read(buf)
-		if n > 0 || err == nil { // zero-length UDP datagrams are still messages
+		n, rerr := src.Read(buf)
+		if n > 0 || rerr == nil { // zero-length UDP datagrams are still messages
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
+				return total, werr, lastActive
 			}
+			total += int64(n)
+			lastActive = time.Now()
+			sharedActive.Store(lastActive.UnixNano())
 		}
-		if err != nil {
-			return // EOF, idle timeout, or closed
+		if rerr != nil {
+			if isTimeout(rerr) {
+				if quiet := time.Since(time.Unix(0, sharedActive.Load())); quiet < idle {
+					continue // the other direction is still alive
+				}
+			}
+			return total, rerr, lastActive // EOF, idle timeout, or closed
 		}
 	}
 }

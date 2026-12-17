@@ -152,7 +152,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if _, err := parseRouteIPv6(d.Str("route.ipv6", "")); err != nil {
 		return err
 	}
-	if _, err := parseRouteSplit(d.Str("route.split", "")); err != nil {
+	if _, err := parseAndroidMode(d.Str("android.mode", "")); err != nil {
 		return err
 	}
 	if _, err := dnsServers(d); err != nil {

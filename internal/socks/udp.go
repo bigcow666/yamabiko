@@ -27,9 +27,13 @@ import (
 // (FRAG not 0) are dropped, as most proxies do.
 
 const (
-	udpIdle       = 2 * time.Minute // a destination quiet this long is let go
-	udpMaxTargets = 256             // destinations one association may have at once
-	udpQueue      = 64              // datagrams waiting for a destination's connection
+	// A destination quiet this long is let go. Five minutes, as the
+	// netstack relay keeps: rarer-speaking long-lived UDP (calls on
+	// hold, push) was cut at two and had to reconnect. Held targets
+	// are bounded by udpMaxTargets per association.
+	udpIdle       = 5 * time.Minute
+	udpMaxTargets = 256 // destinations one association may have at once
+	udpQueue      = 64  // datagrams waiting for a destination's connection
 )
 
 // udpAssociate answers a UDP ASSOCIATE and relays until the TCP connection

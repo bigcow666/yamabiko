@@ -63,7 +63,7 @@ var knownKeys = map[string]bool{
 	"fec.enabled": true, "fec.gen": true, "fec.min": true, "fec.target": true, "fec.harq": true,
 	"cc.enabled": true, "cc.compete": true,
 	"obfs.enabled": true, "obfs.prefix": true,
-	"route.china-direct": true, "route.direct": true, "route.rules": true, "route.ipv6": true, "route.split": true,
+	"route.china-direct": true, "route.direct": true, "route.rules": true, "route.ipv6": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
 	"apps.direct": true, "apps.smart": true, "apps.proxy": true,
@@ -75,6 +75,7 @@ var knownKeys = map[string]bool{
 	"streams.tcp": true, "streams.udp": true,
 	"socks.allow": true, "socks.no-key": true, // and socks-keys.<device>, lanes.<lane>
 	"gateway.enabled": true, "gateway.lan": true,
+	"android.mode": true, "android.direct-domains": true,
 }
 
 // prepared is what a configuration comes to before anything is started.
@@ -96,6 +97,14 @@ type prepared struct {
 // is wrong with the configuration is returned, not printed: the command
 // prints it and exits, a program using the package decides for itself.
 func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
+	return prepareResolving(doc, verbose, nil)
+}
+
+// prepareResolving is prepare with the exits' names resolved by resolve
+// (host:port to address) instead of the system resolver as it stands: the
+// Android TUN run resolves through protected sockets, so a name is not
+// asked of a resolver the tunnel would carry. nil is the system resolver.
+func prepareResolving(doc *conf.Doc, verbose bool, resolve func(addr string) (*net.UDPAddr, error)) (*prepared, error) {
 	if err := validateYamabikoDoc(doc); err != nil {
 		return nil, fmt.Errorf("invalid config: %v", err)
 	}
@@ -128,7 +137,7 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 		}
 	} else {
 		var err error
-		exitNames, addrs, err = parseExits(doc)
+		exitNames, addrs, err = parseExitsResolving(doc, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -534,7 +543,12 @@ func Main() {
 				case <-ctx.Done():
 					return
 				case <-t.C:
-					engine.Maintain(5 * time.Minute)
+					// Thirty minutes, matching the flow tables: the
+					// NAT cleanup at five dropped the mapping of a
+					// direct connection idle that long, and its
+					// next packet was re-NATed (or its replies
+					// unmatched) mid-connection.
+					engine.Maintain(30 * time.Minute)
 				}
 			}
 		}()
@@ -611,6 +625,15 @@ func Main() {
 // ("name=host:port" entries) or a plain `server` (scalar/array; name = addr).
 // If `active` names one of them, it is moved first so the client starts there.
 func parseExits(d *conf.Doc) (names []string, addrs []*net.UDPAddr, err error) {
+	return parseExitsResolving(d, nil)
+}
+
+// parseExitsResolving is parseExits with resolve doing the resolving
+// (prepareResolving); nil is the system resolver.
+func parseExitsResolving(d *conf.Doc, resolve func(addr string) (*net.UDPAddr, error)) (names []string, addrs []*net.UDPAddr, err error) {
+	if resolve == nil {
+		resolve = func(addr string) (*net.UDPAddr, error) { return net.ResolveUDPAddr("udp", addr) }
+	}
 	type ex struct{ name, addr string }
 	var list []ex
 	if d.Has("exits") {
@@ -646,7 +669,7 @@ func parseExits(d *conf.Doc) (names []string, addrs []*net.UDPAddr, err error) {
 		}
 	}
 	for _, e := range list {
-		a, rerr := net.ResolveUDPAddr("udp", e.addr)
+		a, rerr := resolve(e.addr)
 		if rerr != nil {
 			return nil, nil, fmt.Errorf("resolve exit %q (%s): %w", e.name, e.addr, rerr)
 		}

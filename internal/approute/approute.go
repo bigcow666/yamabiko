@@ -240,9 +240,12 @@ type cachedDecision struct {
 
 // maxCache bounds the decision cache. Least-recently-used flows are evicted,
 // preserving stable routing for active flows even under high connection churn.
+// cacheIdle matches the flow tables' thirty minutes: expiring a quiet
+// long-lived connection's decision reclassifies it mid-stream, and if the
+// owning process no longer matches then, its bucket flips under it.
 const (
 	maxCache  = 8192
-	cacheIdle = 2 * time.Minute
+	cacheIdle = 30 * time.Minute
 )
 
 // NewRouter builds a classifier over a policy and a process matcher.

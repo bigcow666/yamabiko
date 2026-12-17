@@ -75,8 +75,12 @@ const (
 
 	flowIdle    = 30 * time.Minute // a connection silent this long is forgotten
 	flowClosing = time.Minute      // and one that has sent FIN or RST, after this
-	udpIdle     = 2 * time.Minute  // a UDP flow silent this long (the engine lets go of it in one)
-	flowSweep   = 30 * time.Second
+	// A UDP flow's placement must outlive the engine's relay of it
+	// (netstack udpRelayIdle, five minutes): forgetting the placement
+	// first lets the next packet be re-placed — possibly the other way
+	// — while the old relay still exists, splitting the flow.
+	udpIdle   = 6 * time.Minute
+	flowSweep = 30 * time.Second
 )
 
 func newStreamRouter(engine injector, tcp, udp bool) *streamRouter {
