@@ -97,7 +97,12 @@ jobs:
         if: steps.meta.outputs.skip != 'true'
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
           export PATH="$(go env GOPATH)/bin:$PATH"
+          # gomobile bind needs golang.org/x/mobile/bind in this module;
+          # the earlier `go mod tidy` drops it (nothing imports it), so
+          # add it back here or bind fails with missing x/mobile.
+          go get golang.org/x/mobile/bind@latest
           gomobile init
           gomobile bind -target=android/arm64 -androidapi 26 \
             -ldflags="-s -w" -o mobile.aar ./mobile
