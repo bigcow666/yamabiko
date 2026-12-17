@@ -127,9 +127,10 @@ effect within seconds, without a restart.
 Build the panel for a release from clean (`flutter clean`, then `flutter
 build windows --release`). A release build keeps of the icon font only the
 icons the code uses, and Flutter has left an older build's font in place:
-the panel then shows blanks for the icons added since. `python
-tool/check_icons.py <Release folder>` checks a built panel for that, and
-`deploy/build-release.sh` runs it before it packs one.
+the panel then shows blanks for the icons added since. `go run
+./gui/tool/checkicons <Release folder>`, from the repository's root, checks a
+built panel for that, and `deploy/build-release.sh` runs it before it packs
+one.
 
 Run `flutter analyze` and `flutter test` before a release. The tests cover the
 control API client, configuration editor loading/synchronization, and the

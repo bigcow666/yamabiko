@@ -24,7 +24,7 @@ TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
 
-複数のクライアントを受け入れるには `-multi` を加えます。その場合、クライアントごとに別の `tun-addr` が必要です。
+複数のクライアントを受け入れるには `-multi` を加えます。その場合、クライアントごとに別の `tun-addr` が必要です。tsubasa の [`deploy/exit.toml.example`](https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example) は、このコマンドを設定ファイルにしたものです。各行に説明があり、対になる `yamabiko.toml` も載せてあります。サーバーを常時動かすためのユニットは tsubasa の `deploy/systemd/` にあります。
 
 **2. 設定ファイル。** 手元のコンピュータに `yamabiko.toml` を置きます。
 
@@ -41,7 +41,7 @@ enabled = true
 enabled = true
 ```
 
-**3. 起動。** まず yamabiko をビルドします（後述の「ビルド」を参照）。ネットワークアダプタの作成には管理者権限が必要なので、管理者権限で起動します。
+**3. 起動。** yamabiko は[リリース](https://github.com/AFK-in-RL/yamabiko/releases)のアーカイブから取るか、ビルドします（後述の「ビルド」を参照）。ネットワークアダプタの作成には管理者権限が必要なので、管理者権限で起動します。
 
 - **Windows：** <https://www.wintun.net> の `wintun.dll` を `yamabiko.exe` と同じフォルダに置き、管理者として開いたターミナルで `yamabiko.exe -config yamabiko.toml` を実行します。
 - **Linux、FreeBSD：** `sudo yamabiko -config yamabiko.toml`

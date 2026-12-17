@@ -54,10 +54,13 @@ type cfgFields struct {
 	// must stay apart on the way through the form.
 	RouteIPv6 string   `json:"route_ipv6"`
 	DNS       []string `json:"dns"`
-	Control   string   `json:"control"`
-	Metrics   string   `json:"metrics"`
-	Reorder   bool     `json:"reorder"`
-	Paths     int      `json:"paths"`
+	// RouteSplit is route.split, read where the adapter is the system's;
+	// absent stays absent.
+	RouteSplit string `json:"route_split,omitempty"`
+	Control    string `json:"control"`
+	Metrics    string `json:"metrics"`
+	Reorder    bool   `json:"reorder"`
+	Paths      int    `json:"paths"`
 	// Per-app routing (model B). AppsEnabled turns the per-flow router on;
 	// AppsSmartDNS is the overseas resolver smart-bucket DNS is steered to. The
 	// three buckets hold exe names: direct = bypass tunnel; smart = overseas DNS
@@ -144,6 +147,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     d.Strs("route.rules"),
 		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
+		RouteSplit:     d.Str("route.split", ""),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
@@ -300,6 +304,9 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if v := strings.TrimSpace(f.RouteIPv6); v != "" {
 		fmt.Fprintf(&b, "ipv6 = %s\n", q(v))
+	}
+	if v := strings.TrimSpace(f.RouteSplit); v != "" {
+		fmt.Fprintf(&b, "split = %s\n", q(v))
 	}
 	smartDNS := f.AppsSmartDNS
 	if smartDNS == "" {

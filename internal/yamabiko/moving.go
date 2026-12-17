@@ -36,6 +36,10 @@ type movingParts struct {
 	keepalive time.Duration
 	hosts     func() *netcfg.HostRoutes // the names desk's single-address routes, if it runs
 	devName   string
+	// systemAdapter: the adapter is the system's, as a phone's VPN service
+	// has it. The system keeps this program's own sockets outside it, so a
+	// server needs no route to stay outside, and this program has none to give.
+	systemAdapter bool
 }
 
 // newMovingTunnel wraps the first client so that the run can move: between
@@ -68,7 +72,7 @@ func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transpo
 		ip = ip.Unmap()
 		pinMu.Lock()
 		defer pinMu.Unlock()
-		if pinned[ip] {
+		if pinned[ip] || p.systemAdapter {
 			return nil
 		}
 		if !ip.Is4() {

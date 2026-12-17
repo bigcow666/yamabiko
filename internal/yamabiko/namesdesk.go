@@ -160,6 +160,9 @@ type deskParts struct {
 	write     func([]byte) error
 	hosts     names.HostRouter
 	logf      func(string, ...any)
+	// Where the two resolvers' sockets are opened, when not as below: a run
+	// whose adapter is the system's opens the probes' inside the tunnel itself.
+	domesticDial, probeDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // newDesk builds the desk and the two resolvers it asks.
@@ -186,9 +189,15 @@ func newDesk(p deskParts) (*names.Desk, error) {
 		dialer := netstack.NewBoundDialer(p.physIndex, p.physName)
 		domestic.Dial = dialer.DialContext
 	}
+	if p.domesticDial != nil {
+		domestic.Dial = p.domesticDial
+	}
 	// Asked through the tunnel: a plain socket, which the system routes in.
 	probe := &names.UDPResolver{Servers: port53(p.cfg.Probe), Stagger: 500 * time.Millisecond,
 		Dial: (&net.Dialer{}).DialContext}
+	if p.probeDial != nil {
+		probe.Dial = p.probeDial
+	}
 	return names.New(names.Options{
 		Rules:      p.rules,
 		Direct:     set,

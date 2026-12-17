@@ -96,6 +96,12 @@ rules = ["cidr,8.8.8.0/24,direct", "suffix,baidu.com,direct"]
 # reaching IPv6 destinations outside the tunnel; "direct" leaves IPv6 to the
 # physical interface, as before.
 ipv6 = "block"
+# Read where the adapter is the system's, as in a phone's VPN service
+# (mobile/vpn), and not by the command with an adapter of its own: "system"
+# asks the system to keep the direct networks outside the adapter (the
+# default); "client" takes every packet in and sends the direct ones out
+# itself.
+# split = "system"
 
 # ── Lanes: more than one exit at a time ──────────────────────────────────────
 # A lane is a name for a choice of exit. Each is set to one of the nodes, and a

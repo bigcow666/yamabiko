@@ -1,0 +1,7 @@
+# The Go framework is built, not kept (see README.md); the project and the
+# two property lists are written by XcodeGen from project.yml.
+/Frameworks/
+/YamabikoVPN.xcodeproj/
+/App/Info.plist
+/Tunnel/Info.plist
+/build/

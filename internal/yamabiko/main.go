@@ -63,7 +63,7 @@ var knownKeys = map[string]bool{
 	"fec.enabled": true, "fec.gen": true, "fec.min": true, "fec.target": true, "fec.harq": true,
 	"cc.enabled": true, "cc.compete": true,
 	"obfs.enabled": true, "obfs.prefix": true,
-	"route.china-direct": true, "route.direct": true, "route.rules": true, "route.ipv6": true,
+	"route.china-direct": true, "route.direct": true, "route.rules": true, "route.ipv6": true, "route.split": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
 	"apps.direct": true, "apps.smart": true, "apps.proxy": true,

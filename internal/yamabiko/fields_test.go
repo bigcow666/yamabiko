@@ -341,6 +341,7 @@ china-direct = true
 direct = ["192.0.2.0/24"]
 rules = ["suffix,example.com,direct"]
 ipv6 = "direct"
+split = "client"
 [apps]
 enabled = true
 smart-dns = "1.1.1.1"

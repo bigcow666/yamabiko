@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# The Xcode project of yamabiko as a VPN on iOS, for XcodeGen
+# (https://github.com/yonaskolb/XcodeGen): `xcodegen generate` in this
+# directory writes YamabikoVPN.xcodeproj. See README.md.
+#
+# No team and no signing identity is named here. To put the application on a
+# phone, set your own team on both targets (DEVELOPMENT_TEAM below, or in
+# Xcode under Signing & Capabilities) and bundle identifiers you can register.
+# The Network Extensions capability needs membership of the Apple Developer
+# Program: a free Apple ID cannot sign these targets.
+name: YamabikoVPN
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_BITCODE: NO
+targets:
+  YamabikoVPN:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+    dependencies:
+      - target: YamabikoTunnel
+      # The Go core, built by gomobile (see README.md): a static framework,
+      # linked into each target and not embedded.
+      - framework: Frameworks/Yamabiko.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.afk-in-rl.yamabikoVPN
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: yamabiko
+        CFBundleLocalizations: [en, zh-Hans]
+        ITSAppUsesNonExemptEncryption: false
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+  YamabikoTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Tunnel
+      - Shared
+    dependencies:
+      - framework: Frameworks/Yamabiko.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        # The application looks for its extension under its own identifier
+        # with ".tunnel" after it: keep the two in step.
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.afk-in-rl.yamabikoVPN.tunnel
+        CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: yamabiko tunnel
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+schemes:
+  YamabikoVPN:
+    build:
+      targets:
+        YamabikoVPN: all
+        YamabikoTunnel: all

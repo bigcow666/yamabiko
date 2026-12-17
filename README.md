@@ -30,7 +30,8 @@ from 21 % lost to 0.033 %.
 
 **1. A server.** On a Linux machine you can reach, install `tsubasa-tun` from
 [tsubasa](https://github.com/AFK-in-RL/tsubasa)
-(`go install github.com/AFK-in-RL/tsubasa/cmd/tsubasa-tun@latest`) and run it
+(an archive of its releases, or
+`go install github.com/AFK-in-RL/tsubasa/cmd/tsubasa-tun@latest`) and run it
 as root:
 
 ```sh
@@ -39,7 +40,11 @@ TSUBASA_PASSWORD='a long random secret' \
 ```
 
 Add `-multi` to serve more than one client; each then needs a `tun-addr` of
-its own.
+its own. tsubasa's
+[`deploy/exit.toml.example`](https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example)
+is this command as a config file, each line explained, beside the
+`yamabiko.toml` that goes with it; its `deploy/systemd/` has a unit to keep
+the server running.
 
 **2. A config file**, `yamabiko.toml`, on your computer:
 
@@ -56,7 +61,9 @@ enabled = true
 enabled = true
 ```
 
-**3. Run it.** Build yamabiko first (see *Build* below), then run it with
+**3. Run it.** Take yamabiko from an archive of the
+[releases](https://github.com/AFK-in-RL/yamabiko/releases), or build it (see
+*Build* below), then run it with
 administrator rights, which creating the network adapter needs:
 
 - **Windows:** put `wintun.dll` from <https://www.wintun.net> next to
