@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"net"
 	"net/netip"
 	"sync"
@@ -57,6 +58,7 @@ type flowKey struct {
 
 type flowState struct {
 	stream  bool
+	verdict names.Verdict // the android router's placement; the stream router leaves it None
 	closing bool
 	last    time.Time
 }

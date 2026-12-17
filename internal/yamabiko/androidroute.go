@@ -16,6 +16,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/nat"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
 // The Android TUN router: the PacketRouter of RunAndroidTun. The desktop
@@ -38,24 +39,25 @@ import (
 // (the flow table below), so a learned address expiring, or being learned
 // late, never moves a connection under way.
 //
-// Direct domains (android.direct-domains, a file of one domain suffix a
-// line): the router reads the DNS questions on the adapter and steers
-// them, so which resolver answers never depends on the address the system
-// was configured with. In split mode a UDP question about a name under a
-// direct suffix is rewritten to the domestic resolver (223.5.5.5) and
-// goes direct, and its answer's A records are learned as direct addresses
-// for a while; every other question — a foreign name, a name that does
-// not parse, and in global mode any name — is rewritten to 1.1.1.1 and
-// tunnelled, so a foreign name is never asked in the clear on the local
-// network (the failure this replaces: a system DNS of 223.5.5.5 sent every
-// question there directly). The answer's source is rewritten back to the
-// resolver the application addressed. A question to a private or reserved
-// resolver (the LAN's own) is left alone and placed by address, as is
-// everything in direct mode. DNS over TCP cannot be steered by name — the
-// name is not in the SYN — so a public TCP resolver is rewritten to
-// 1.1.1.1 and tunnelled whole; it teaches the learning nothing, as DoH
-// and DoT do not, and a name resolved before the core started is only as
-// direct as its address is.
+// Manual rules (android.rules, the route.rules line format:
+// suffix|domain|keyword,NAME,direct|proxy|block and
+// cidr,RANGE,direct|proxy|block) override the mode in every mode:
+// a name ruled direct is resolved by the domestic resolver and its
+// answers are learned direct, a name ruled proxy is resolved through
+// the tunnel and its answers are learned into the tunnel (a China
+// address included), a name ruled block is answered NODATA, and a
+// ruled address range is placed as ruled whatever the mode says.
+// Without a manual rule a question is rewritten to 1.1.1.1 and
+// tunnelled in split and global mode, so a foreign name is never
+// asked in the clear on the local network; direct mode leaves DNS
+// alone. The answer's source is rewritten back to the resolver the
+// application addressed. A question to a private or reserved
+// resolver (the LAN's own) is left alone and placed by address.
+// DNS over TCP cannot be steered by name — the name is not in the
+// SYN — so a public TCP resolver is rewritten to 1.1.1.1 and
+// tunnelled whole outside direct mode; it teaches the learning
+// nothing, as DoH and DoT do not, and a name resolved before the
+// core started is only as direct as its address is.
 //
 // QUIC (UDP to port 443) bound for the tunnel is refused here with an ICMP
 // port-unreachable in split and global mode, so the application falls back
@@ -228,12 +230,14 @@ func (s suffixSet) contains(name string) bool {
 	return false
 }
 
-// loadDirectDomains reads the android.direct-domains file: one domain
-// suffix a line, blank lines and #-comments passed over, a leading dot
-// taken off, case folded. A line that is not a plausible name is skipped
-// and counted, not fatal: the file is generated (the application extracts
-// it from a geosite list), and one bad line must not lose the rest.
-func loadDirectDomains(path string) (set suffixSet, skipped int, err error) {
+// loadSuffixFile reads a generated suffix list (android.smart-domains,
+// extracted from geosite:cn by the application): one domain suffix a
+// line, blank lines and #-comments passed over, a leading dot taken
+// off, case folded. A line that is not a plausible name, a bare TLD
+// other than cn and the Chinese IDN TLDs, and a foreign-blacklist
+// name are skipped and counted, not fatal: one bad line in a
+// generated file must not lose the rest.
+func loadSuffixFile(path string) (set suffixSet, skipped int, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, 0, err
@@ -248,19 +252,11 @@ func loadDirectDomains(path string) (set suffixSet, skipped int, err error) {
 		if line == "" {
 			continue
 		}
-		if !plausibleName(line) {
+		if !plausibleName(line) || isForeignName(line) {
 			skipped++
 			continue
 		}
 		if !strings.Contains(line, ".") && line != "cn" && !strings.HasPrefix(line, "xn--") {
-			// A bare label is a whole TLD as a suffix: the generated lists
-			// carry brand TLDs (baidu, taobao) and could as easily carry a
-			// generic one, which would send every name under it direct.
-			// Only cn and the Chinese IDN TLDs are kept bare.
-			skipped++
-			continue
-		}
-		if isForeignName(line) {
 			skipped++
 			continue
 		}
@@ -281,6 +277,95 @@ func plausibleName(s string) bool {
 		}
 	}
 	return true
+}
+
+// manualRules is android.rules parsed: name rules in the official
+// names.Rules (most specific wins), address rules as prefixes (the
+// longest matching prefix wins, a later rule winning a tie).
+type manualRules struct {
+	names *names.Rules
+	cidrs []manualCIDR
+	count int
+}
+
+type manualCIDR struct {
+	prefix  netip.Prefix
+	verdict names.Verdict
+}
+
+// parseManualRules reads android.rules lines in the route.rules
+// format. A bad line is an error, not a skip: the application writes
+// these from what the user typed and validates first, so a line that
+// does not parse here is a bug, and silently dropping it would send
+// that traffic the other way without a word.
+func parseManualRules(raw []string) (*manualRules, error) {
+	m := &manualRules{names: names.NewRules()}
+	for _, line := range raw {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kind := strings.ToLower(ruleKind(line))
+		switch kind {
+		case "suffix", "domain-suffix", "domain", "full", "keyword", "domain-keyword":
+			if err := m.names.Add(line, ""); err != nil {
+				return nil, fmt.Errorf("android.rules: %w", err)
+			}
+		case "cidr", "ip-cidr", "ip":
+			parts := strings.SplitN(line, ",", 3)
+			if len(parts) != 3 {
+				return nil, fmt.Errorf("android.rules: rule %q must be cidr,RANGE,direct|proxy|block", line)
+			}
+			value := strings.TrimSpace(parts[1])
+			verdict, ok := names.ParseVerdict(parts[2])
+			if !ok {
+				return nil, fmt.Errorf("android.rules: rule %q must end in direct, proxy or block", line)
+			}
+			prefix, err := netip.ParsePrefix(value)
+			if err != nil {
+				addr, aerr := netip.ParseAddr(value)
+				if aerr != nil {
+					return nil, fmt.Errorf("android.rules: rule %q has invalid CIDR %q", line, value)
+				}
+				prefix = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			m.cidrs = append(m.cidrs, manualCIDR{prefix.Masked(), verdict})
+		default:
+			return nil, fmt.Errorf("android.rules: rule %q has invalid type %q (suffix, domain, keyword or cidr)", line, kind)
+		}
+		m.count++
+	}
+	return m, nil
+}
+
+func (m *manualRules) len() int {
+	if m == nil {
+		return 0
+	}
+	return m.count
+}
+
+func (m *manualRules) nameVerdict(name string) names.Verdict {
+	if m == nil || name == "" {
+		return names.None
+	}
+	verdict, _ := m.names.Match(name)
+	return verdict
+}
+
+func (m *manualRules) cidrVerdict(addr netip.Addr) names.Verdict {
+	if m == nil {
+		return names.None
+	}
+	verdict := names.None
+	best := -1
+	for _, c := range m.cidrs {
+		if c.prefix.Contains(addr) && c.prefix.Bits() >= best {
+			best = c.prefix.Bits()
+			verdict = c.verdict
+		}
+	}
+	return verdict
 }
 
 const (
@@ -306,15 +391,16 @@ type androidRouter struct {
 	streams   *streamRouter      // nil: tunnelled TCP stays packets
 	writeBack func([]byte) error // to the adapter: IPv6 refusals
 	ranges    *ipRanges
-	suffixes  suffixSet
+	manual    *manualRules
+	smart     suffixSet // geosite:cn suffixes for smart DNS (split mode)
 	now       func() time.Time
 	dnsDirect *nat.DNSSteer // rewrites direct questions to dnsDirectResolver, and their answers back
 	dnsTunnel *nat.DNSSteer // and the rest to dnsTunnelResolver
 
 	mu      sync.Mutex
-	flows   map[flowKey]*flowState // flowState.stream reads as "direct" here
-	learned map[netip.Addr]time.Time
-	pending map[dnsKey]time.Time
+	flows   map[flowKey]*flowState // flowState.verdict is the placement here
+	learned map[netip.Addr]learnedEntry
+	pending map[dnsKey]pendingEntry
 	// names is address -> name from DNS answers seen on the way back,
 	// for the connection log only: a flow's destination reads as a name
 	// instead of a bare address. It steers nothing.
@@ -325,22 +411,38 @@ type androidRouter struct {
 	refuseLast time.Time
 	// Refusal logging aggregate: first refusal of a kind logs at once,
 	// the rest count up for one summary line (see logRefusal).
-	refuseLogAt    time.Time
-	refuseHeldQUIC int
-	refuseHeldV6   int
+	refuseLogAt     time.Time
+	refuseHeldQUIC  int
+	refuseHeldV6    int
+	refuseHeldBlock int
 
 	nDirect, nTunnel, nDrop, nLearned    atomic.Uint64
 	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
 }
 
-func newAndroidRouter(mode androidMode, blockIPv6 bool, ranges *ipRanges, suffixes suffixSet, writeBack func([]byte) error) *androidRouter {
+// learnedEntry is an address a manual name rule's DNS answer named,
+// and where traffic to it goes until the entry expires.
+type learnedEntry struct {
+	verdict names.Verdict
+	until   time.Time
+}
+
+// pendingEntry is a remembered DNS question: the verdict its name
+// was ruled, so its answer can be learned under that verdict.
+type pendingEntry struct {
+	verdict names.Verdict // None with smart set: classify by answer address
+	smart   bool
+	until   time.Time
+}
+
+func newAndroidRouter(mode androidMode, blockIPv6 bool, ranges *ipRanges, manual *manualRules, smart suffixSet, writeBack func([]byte) error) *androidRouter {
 	return &androidRouter{
-		mode: mode, blockIPv6: blockIPv6, ranges: ranges, suffixes: suffixes,
+		mode: mode, blockIPv6: blockIPv6, ranges: ranges, manual: manual, smart: smart,
 		writeBack: writeBack, now: time.Now,
 		dnsDirect: nat.NewDNSSteer(dnsDirectResolver),
 		dnsTunnel: nat.NewDNSSteer(dnsTunnelResolver),
-		flows:     make(map[flowKey]*flowState), learned: make(map[netip.Addr]time.Time),
-		pending: make(map[dnsKey]time.Time), names: make(map[netip.Addr]nameEntry),
+		flows:     make(map[flowKey]*flowState), learned: make(map[netip.Addr]learnedEntry),
+		pending: make(map[dnsKey]pendingEntry), names: make(map[netip.Addr]nameEntry),
 	}
 }
 
@@ -370,48 +472,137 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		r.nDrop.Add(1) // neither the tunnel nor a dial can carry these
 		return false
 	}
-	if r.mode == androidDirect {
+	// DNS is steered by name, unless a manual address rule names the
+	// resolver itself: that rule is the placement, unsteered.
+	if r.manual.cidrVerdict(dst) == names.None {
+		if handled, tunnel := r.steerDNS(pkt, dst); handled {
+			if tunnel {
+				return r.toTunnel(pkt)
+			}
+			return false // injected direct, or answered/refused, by steerDNS
+		}
+	}
+	switch r.placedVerdict(pkt, dst) {
+	case names.Direct:
 		r.nDirect.Add(1)
 		r.direct.Inject(pkt)
 		return false
-	}
-	if handled, tunnel := r.steerDNS(pkt, dst); handled {
-		if tunnel {
-			return r.toTunnel(pkt)
-		}
-		return false // injected into the direct engine by steerDNS
-	}
-	if r.mode == androidGlobal {
+	case names.Block:
+		r.refuseBlocked(pkt, dst)
+		return false
+	default: // proxy: the tunnel
 		if r.refuseQUIC(pkt, dst) {
 			return false
 		}
 		return r.toTunnel(pkt)
 	}
-	if r.placed(pkt, dst) {
-		r.nDirect.Add(1)
-		r.direct.Inject(pkt)
-		return false
-	}
-	if r.refuseQUIC(pkt, dst) {
-		return false
-	}
-	return r.toTunnel(pkt)
 }
 
-// steerDNS places a DNS packet by the name it asks about (split/global
-// only; direct mode never calls it): handled says the packet was DNS to a
-// public resolver and has been rewritten to the resolver that should
-// answer it, tunnel says that resolver is reached through the tunnel. A
-// direct question is injected into the direct engine here; a tunnel one
-// is left for the caller to tunnel. Anything else is not handled and is
-// placed by address as before.
+// refuseBlocked refuses a packet a manual rule blocks: a reset for
+// TCP, an ICMP port-unreachable for UDP, a plain drop for the rest,
+// so the application fails at once instead of waiting out a timeout.
+func (r *androidRouter) refuseBlocked(pkt []byte, dst netip.Addr) {
+	r.nDrop.Add(1)
+	r.logRefusal("BLOCK", dst)
+	if reply := reset4(pkt); reply != nil && r.writeBack != nil {
+		_ = r.writeBack(reply)
+		return
+	}
+	if reply := r.refuse4(pkt); reply != nil && r.writeBack != nil {
+		_ = r.writeBack(reply)
+	}
+}
+
+// reset4 builds the TCP reset answering pkt, from the address it was
+// going to: RST|ACK acknowledging the SYN (or the segment) it answers.
+// Nil when pkt is not a well-formed IPv4 TCP packet.
+func reset4(pkt []byte) []byte {
+	if len(pkt) < 40 || pkt[0]>>4 != 4 || pkt[9] != 6 {
+		return nil
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+20 {
+		return nil
+	}
+	seg := pkt[ihl:]
+	out := make([]byte, 40)
+	out[0] = 0x45
+	binary.BigEndian.PutUint16(out[2:], 40)
+	out[8], out[9] = 64, 6
+	copy(out[12:16], pkt[16:20]) // from the destination
+	copy(out[16:20], pkt[12:16]) // back to the sender
+	copy(out[20:22], seg[2:4])   // its port
+	copy(out[22:24], seg[0:2])   // the sender's port
+	seq := binary.BigEndian.Uint32(seg[4:])
+	ack := binary.BigEndian.Uint32(seg[8:])
+	if seg[13]&tcpACK != 0 {
+		// Answering a segment that acknowledged: the reset's sequence
+		// is what it acknowledged, and it acknowledges nothing.
+		binary.BigEndian.PutUint32(out[24:], ack)
+		out[33] = tcpRST
+	} else {
+		binary.BigEndian.PutUint32(out[28:], seq+1)
+		out[33] = tcpRST | tcpACK
+	}
+	out[32] = 5 << 4
+	binary.BigEndian.PutUint16(out[10:], ipChecksum(out[:20]))
+	binary.BigEndian.PutUint16(out[36:], tcpChecksum(out))
+	return out
+}
+
+// tcpChecksum is the TCP checksum of an IPv4 packet, pseudo-header
+// included.
+func tcpChecksum(pkt []byte) uint16 {
+	sum := uint32(6) + uint32(len(pkt)-20)
+	for i := 12; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(pkt[i:]))
+	}
+	body := pkt[20:]
+	for i := 0; i+1 < len(body); i += 2 {
+		if i == 16 {
+			continue // the checksum field itself
+		}
+		sum += uint32(binary.BigEndian.Uint16(body[i:]))
+	}
+	if len(body)%2 != 0 {
+		sum += uint32(body[len(body)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// steerDNS places a DNS packet by the name it asks about: handled says
+// the packet was DNS to a public resolver and has been dealt with —
+// rewritten to the resolver that should answer it, answered NODATA
+// (a blocked name, or AAAA under IPv6 block) — and tunnel says that
+// resolver is reached through the tunnel. A direct question is
+// injected into the direct engine here; a tunnel one is left for the
+// caller to tunnel. Anything else is not handled and is placed by
+// address as before. A manual name rule steers in every mode; without
+// one, split and global tunnel the question and direct mode leaves it.
 func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bool) {
 	if privateRanges.contains(dst) {
 		return false, false // the LAN's own resolver: left alone
 	}
 	if dport, payload, ok := udpDstPort(pkt); ok && dport == 53 {
 		_, name, qtype, parsed := parseDNSQuery(payload)
-		if parsed && qtype == 28 && r.blockIPv6 {
+		verdict := names.None
+		if parsed {
+			verdict = r.manual.nameVerdict(name)
+		}
+		if verdict == names.Block {
+			// A blocked name does not exist: NODATA at once, so the
+			// application stops instead of resolving and retrying.
+			if reply := dnsNoDataReply(pkt, payload); reply != nil && r.writeBack != nil {
+				_ = r.writeBack(reply)
+			}
+			r.nDrop.Add(1)
+			r.logRefusal("BLOCK", dst)
+			return true, false
+		}
+		if parsed && qtype == 28 && r.blockIPv6 && r.mode != androidDirect {
 			// IPv6 is refused in this mode, so an AAAA answer only sends
 			// the application to an address it cannot use, to wait on the
 			// refusal. Answer NODATA here instead: no IPv6 address, fall
@@ -426,19 +617,51 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			return true, false
 		}
 		r.sweepSteers()
-		if r.mode == androidSplit && parsed && !isForeignName(name) && r.suffixes.contains(name) { // suffixes empty in production: DNS all via tunnel
-			r.dnsDirect.Query(pkt) // already addressed there: Query leaves it, the placement stands
-			r.sniffQuery(pkt)      // remembered under the resolver that will answer
+		switch verdict {
+		case names.Direct:
+			r.dnsDirect.Query(pkt) // rewrites to the domestic resolver
+			r.sniffQuery(pkt, verdict)
+			r.nDNSDirect.Add(1)
+			r.nDirect.Add(1)
+			r.direct.Inject(pkt)
+			return true, false
+		case names.Proxy:
+			r.dnsTunnel.Query(pkt)
+			r.sniffQuery(pkt, verdict)
+			r.nDNSTunnel.Add(1)
+			return true, true
+		}
+		if r.mode == androidDirect {
+			return false, false // unruled DNS in direct mode: as addressed
+		}
+		if r.mode == androidSplit && parsed && !isForeignName(name) && r.smart.contains(name) {
+			// Smart fallback: a geosite:cn name is asked of the
+			// domestic resolver direct, so it gets its domestic CDN
+			// answer; the answer is learned per address (China
+			// address direct, anything else tunnelled), so a mirror
+			// or foreign answer never drags the flow direct by name
+			// alone. Manual rules above win over this.
+			r.dnsDirect.Query(pkt)
+			r.sniffSmart(pkt)
 			r.nDNSDirect.Add(1)
 			r.nDirect.Add(1)
 			r.direct.Inject(pkt)
 			return true, false
 		}
 		r.dnsTunnel.Query(pkt)
+		if r.mode == androidSplit && parsed {
+			// Smart probe: an unknown name is resolved through the
+			// tunnel (never in the clear) and its answer classified
+			// per address for the flows that follow.
+			r.sniffSmart(pkt)
+		}
 		r.nDNSTunnel.Add(1)
 		return true, true
 	}
 	if k, _, ok := tcpFlow(pkt); ok && k.dst.Port() == 53 {
+		if r.mode == androidDirect {
+			return false, false
+		}
 		// The name is not in the SYN, so TCP DNS cannot be split by it:
 		// the whole connection goes to the tunnel resolver rather than
 		// asking a foreign name in the clear.
@@ -609,6 +832,22 @@ func (r *androidRouter) route6(pkt []byte) bool {
 			r.nDrop.Add(1) // neither the tunnel nor a dial can carry these
 			return false
 		}
+		// A manual address rule places IPv6 too, except proxy: the
+		// tunnel carries IPv4 only, so a proxied IPv6 destination
+		// falls through to the mode's IPv6 handling below.
+		switch r.manual.cidrVerdict(dst) {
+		case names.Direct:
+			r.nDirect.Add(1)
+			r.direct.Inject(pkt)
+			return false
+		case names.Block:
+			r.nDrop.Add(1)
+			r.logRefusal("BLOCK", dst)
+			if reply := r.refuse6(pkt); reply != nil && r.writeBack != nil {
+				_ = r.writeBack(reply)
+			}
+			return false
+		}
 		if r.mode == androidDirect || !r.blockIPv6 || isPrivate6(dst) {
 			r.nDirect.Add(1)
 			r.direct.Inject(pkt)
@@ -649,42 +888,85 @@ func (r *androidRouter) refuse6(pkt []byte) []byte {
 	return nat.Unreachable6(pkt)
 }
 
-// placed says whether this packet's connection is direct, placing it by
-// its destination if this is the first packet seen. Non-TCP/UDP packets
-// belong to no connection and are placed by address each time.
-func (r *androidRouter) placed(pkt []byte, dst netip.Addr) bool {
+// placedVerdict says where this packet's connection goes, placing it
+// by its destination if this is the first packet seen: a manual
+// address rule first, then an address learned from a manual name
+// rule's answer, then the name the address was learned under, then
+// the mode (split: the direct ranges direct, the rest tunnelled;
+// global: tunnelled; direct: direct). A foreign name on a China
+// mirror address still tunnels unless a manual rule says otherwise.
+// Non-TCP/UDP packets belong to no connection and are placed by
+// address each time. A connection stays where it was placed.
+func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict {
 	k, flags, ok := tcpFlow(pkt)
 	if !ok {
 		k, ok = udpFlow(pkt)
 		flags = 0
 	}
-	if !ok {
-		return r.isDirectIP(dst)
-	}
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	f := r.flows[k]
-	if f == nil {
-		direct := r.isDirectIPLocked(dst, now)
-		if direct {
-			if e, ok := r.names[dst]; ok && isForeignName(e.name) {
-				direct = false // a foreign name on a China mirror address still tunnels (and its QUIC is refused)
+	if ok {
+		if f := r.flows[k]; f != nil {
+			f.last = now
+			if flags&(tcpFIN|tcpRST) != 0 {
+				f.closing = true
 			}
+			if now.Sub(r.sweep) >= flowSweep {
+				r.sweepLocked(now)
+			}
+			return f.verdict
 		}
-		f = &flowState{stream: direct}
+	}
+	verdict := r.verdictLocked(dst, now)
+	if ok {
+		f := &flowState{stream: verdict == names.Direct, verdict: verdict, last: now}
+		if flags&(tcpFIN|tcpRST) != 0 {
+			f.closing = true
+		}
 		if len(r.flows) < maxFlows {
 			r.flows[k] = f
 		}
 	}
-	f.last = now
-	if flags&(tcpFIN|tcpRST) != 0 {
-		f.closing = true
-	}
 	if now.Sub(r.sweep) >= flowSweep {
 		r.sweepLocked(now)
 	}
-	return f.stream
+	return verdict
+}
+
+// verdictLocked is placedVerdict's decision for a new connection,
+// with r.mu held.
+func (r *androidRouter) verdictLocked(dst netip.Addr, now time.Time) names.Verdict {
+	if verdict := r.manual.cidrVerdict(dst); verdict != names.None {
+		return verdict
+	}
+	if e, ok := r.learned[dst]; ok {
+		if now.After(e.until) {
+			delete(r.learned, dst)
+		} else {
+			return e.verdict
+		}
+	}
+	// The name an address was seen under never places it by itself:
+	// learnNames trusts any answer for display, and a spoofed one
+	// must not move traffic. Only a remembered question's answer
+	// (learned, above) and the foreign blacklist read the name.
+	if e, ok := r.names[dst]; ok && !now.After(e.until) {
+		if isForeignName(e.name) && r.mode != androidDirect && r.manual.nameVerdict(e.name) == names.None {
+			return names.Proxy // a foreign name on a China mirror address still tunnels (and its QUIC is refused)
+		}
+	}
+	switch r.mode {
+	case androidDirect:
+		return names.Direct
+	case androidGlobal:
+		return names.Proxy
+	default:
+		if r.ranges.contains(dst) {
+			return names.Direct
+		}
+		return names.Proxy
+	}
 }
 
 func (r *androidRouter) sweepLocked(now time.Time) {
@@ -695,13 +977,13 @@ func (r *androidRouter) sweepLocked(now time.Time) {
 			delete(r.flows, k)
 		}
 	}
-	for a, until := range r.learned {
-		if now.After(until) {
+	for a, e := range r.learned {
+		if now.After(e.until) {
 			delete(r.learned, a)
 		}
 	}
-	for k, until := range r.pending {
-		if now.After(until) {
+	for k, e := range r.pending {
+		if now.After(e.until) {
 			delete(r.pending, k)
 		}
 	}
@@ -710,32 +992,6 @@ func (r *androidRouter) sweepLocked(now time.Time) {
 			delete(r.names, a)
 		}
 	}
-}
-
-func (r *androidRouter) isDirectIP(dst netip.Addr) bool {
-	if r.ranges.contains(dst) {
-		return true
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.learnedLocked(dst, r.now())
-}
-
-// isDirectIPLocked is isDirectIP with r.mu held.
-func (r *androidRouter) isDirectIPLocked(dst netip.Addr, now time.Time) bool {
-	return r.ranges.contains(dst) || r.learnedLocked(dst, now)
-}
-
-func (r *androidRouter) learnedLocked(dst netip.Addr, now time.Time) bool {
-	until, ok := r.learned[dst]
-	if !ok {
-		return false
-	}
-	if now.After(until) {
-		delete(r.learned, dst)
-		return false
-	}
-	return true
 }
 
 func (r *androidRouter) toTunnel(pkt []byte) bool {
@@ -842,35 +1098,40 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 	now := r.now()
 	r.mu.Lock()
 	if now.Sub(r.refuseLogAt) < 30*time.Second {
-		if kind == "QUIC" {
+		switch kind {
+		case "QUIC":
 			r.refuseHeldQUIC++
-		} else {
+		case "BLOCK":
+			r.refuseHeldBlock++
+		default:
 			r.refuseHeldV6++
 		}
 		r.mu.Unlock()
 		return
 	}
-	heldQUIC, heldV6 := r.refuseHeldQUIC, r.refuseHeldV6
-	r.refuseHeldQUIC, r.refuseHeldV6 = 0, 0
+	heldQUIC, heldV6, heldBlock := r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock
+	r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock = 0, 0, 0
 	r.refuseLogAt = now
 	r.mu.Unlock()
-	if heldQUIC+heldV6 > 0 {
-		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
-			heldQUIC, heldV6)
+	if heldQUIC+heldV6+heldBlock > 0 {
+		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
+			heldQUIC, heldV6, heldBlock)
 	}
-	if kind == "QUIC" {
+	if kind == "BLOCK" {
+		log.Printf("[conn] 拦截 %s 原因=手动分流规则 block", dst)
+	} else if kind == "QUIC" {
 		log.Printf("[conn] 拒绝 QUIC udp %s:443 原因=隧道方向QUIC拒绝(ICMP port-unreachable) 逼TCP回退", dst)
 	} else {
 		log.Printf("[conn] 拒绝 IPv6 %s 原因=IPv6拦截(RST/ICMPv6) 逼IPv4回退", dst)
 	}
 }
 
-// sniffQuery remembers a DNS question about a direct name, so its answer
-// can be recognised. Split mode with a domain file only; called after
-// steering, so the question is remembered under the domestic resolver
-// that will answer it.
-func (r *androidRouter) sniffQuery(pkt []byte) {
-	if r.mode != androidSplit || len(r.suffixes) == 0 {
+// sniffQuery remembers a DNS question about a manually ruled name,
+// so its answer can be recognised and learned under that verdict.
+// Called after steering, so the question is remembered under the
+// resolver that will answer it.
+func (r *androidRouter) sniffQuery(pkt []byte, verdict names.Verdict) {
+	if verdict == names.None || verdict == names.Block {
 		return
 	}
 	src, dst, payload, ok := udpPayload(pkt)
@@ -878,7 +1139,7 @@ func (r *androidRouter) sniffQuery(pkt []byte) {
 		return
 	}
 	id, name, qtype, ok := parseDNSQuery(payload)
-	if !ok || qtype != 1 || !r.suffixes.contains(name) {
+	if !ok || qtype != 1 || r.manual.nameVerdict(name) != verdict {
 		return
 	}
 	now := r.now()
@@ -887,18 +1148,41 @@ func (r *androidRouter) sniffQuery(pkt []byte) {
 		r.sweepLocked(now)
 	}
 	if len(r.pending) < maxPending {
-		r.pending[dnsKey{id, src, dst}] = now.Add(pendingTTL)
+		r.pending[dnsKey{id, src, dst}] = pendingEntry{verdict: verdict, until: now.Add(pendingTTL)}
 	}
 	r.mu.Unlock()
 }
 
 // sniffResponse learns the A records of an answer to a remembered
-// question. It is called on every packet on its way back to the adapter —
-// from the tunnel, the direct engine and the stream engine alike — and
-// only a remembered question's answer teaches it anything, so an
-// unsolicited or spoofed answer cannot move an address direct.
+// question, under the verdict the name was ruled. It is called on
+// every packet on its way back to the adapter — from the tunnel, the
+// direct engine and the stream engine alike — and only a remembered
+// question's answer teaches it anything, so an unsolicited or spoofed
+// answer cannot move an address.
+// sniffSmart remembers a smart-DNS question (geosite direct or
+// tunnel probe) so its answer can be classified per address.
+func (r *androidRouter) sniffSmart(pkt []byte) {
+	src, dst, payload, ok := udpPayload(pkt)
+	if !ok || dst.Port() != 53 {
+		return
+	}
+	id, _, qtype, ok := parseDNSQuery(payload)
+	if !ok || qtype != 1 {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if len(r.pending) >= maxPending {
+		r.sweepLocked(now)
+	}
+	if len(r.pending) < maxPending {
+		r.pending[dnsKey{id, src, dst}] = pendingEntry{smart: true, until: now.Add(pendingTTL)}
+	}
+	r.mu.Unlock()
+}
+
 func (r *androidRouter) sniffResponse(pkt []byte) {
-	if r.mode != androidSplit || len(r.suffixes) == 0 {
+	if r.manual.len() == 0 && len(r.smart) == 0 && r.mode != androidSplit {
 		return
 	}
 	src, dst, payload, ok := udpPayload(pkt)
@@ -906,18 +1190,24 @@ func (r *androidRouter) sniffResponse(pkt []byte) {
 		return
 	}
 	id, name, addrs, ok := parseDNSResponse(payload)
-	if !ok || len(addrs) == 0 || isForeignName(name) || !r.suffixes.contains(name) {
+	if !ok || len(addrs) == 0 {
 		return
 	}
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	key := dnsKey{id, dst, src} // the question's sockets, reversed
-	until, remembered := r.pending[key]
-	if !remembered || now.After(until) {
+	entry, remembered := r.pending[key]
+	if !remembered || now.After(entry.until) {
 		return
 	}
 	delete(r.pending, key)
+	if !entry.smart && r.manual.nameVerdict(name) != entry.verdict {
+		return
+	}
+	if entry.smart && r.manual.nameVerdict(name) != names.None {
+		return // a manual rule outranks the smart classification
+	}
 	if len(r.learned) >= maxLearned {
 		r.sweepLocked(now)
 	}
@@ -933,7 +1223,16 @@ func (r *androidRouter) sniffResponse(pkt []byte) {
 			if _, had := r.learned[a.addr]; !had {
 				r.nLearned.Add(1)
 			}
-			r.learned[a.addr] = now.Add(hold)
+			verdict := entry.verdict
+			if entry.smart {
+				// Classify by address: a China/private answer goes
+				// direct, anything else stays in the tunnel.
+				verdict = names.Proxy
+				if r.ranges.contains(a.addr) || privateRanges.contains(a.addr) {
+					verdict = names.Direct
+				}
+			}
+			r.learned[a.addr] = learnedEntry{verdict, now.Add(hold)}
 		}
 	}
 }

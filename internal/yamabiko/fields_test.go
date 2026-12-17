@@ -366,7 +366,8 @@ enabled = false
 lan = ["192.168.1.0/24"]
 [android]
 mode = "global"
-direct-domains = "/data/direct-domains.txt"
+rules = ["suffix,baidu.com,direct", "cidr,203.0.113.0/24,block"]
+smart-domains = "/data/smart-domains.txt"
 [socks-keys]
 phone = "`+key+`"
 [subscription]

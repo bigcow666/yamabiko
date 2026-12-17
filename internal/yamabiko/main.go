@@ -75,7 +75,7 @@ var knownKeys = map[string]bool{
 	"streams.tcp": true, "streams.udp": true,
 	"socks.allow": true, "socks.no-key": true, // and socks-keys.<device>, lanes.<lane>
 	"gateway.enabled": true, "gateway.lan": true,
-	"android.mode": true, "android.direct-domains": true,
+	"android.mode": true, "android.rules": true, "android.smart-domains": true, "android.direct-domains": true,
 }
 
 // prepared is what a configuration comes to before anything is started.

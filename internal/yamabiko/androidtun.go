@@ -40,8 +40,9 @@ import (
 // ignored (the adapter is the inbound); tun-addr may be left out, as
 // nothing here configures an adapter with it. android.mode picks the
 // split ("split", the default, "global", "direct") and
-// android.direct-domains names a file of domain suffixes whose answers
-// stay direct. Exits and the active node both work; moving to another
+// android.rules carries manual split rules (suffix|domain|keyword,
+// NAME,direct|proxy|block and cidr,RANGE,direct|proxy|block) that
+// override the mode. Exits and the active node both work; moving to another
 // node is a restart with a new configuration, as in the proxy mode. The
 // per-application rules, the names desk, lanes and the LAN gateway are
 // the desktop adapter's and do not run here.
@@ -80,16 +81,40 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		return err
 	}
 	// Official simple split: everything tunnels except China/private
-	// IP ranges. No direct-domain steering (the 100k geosite list
-	// misdirected foreign names); DNS all resolves via the tunnel.
-	var suffixes suffixSet
+	// IP ranges, DNS all resolves via the tunnel — plus the manual
+	// android.rules the user typed, which override the mode.
+	manual, err := parseManualRules(doc.Strs("android.rules"))
+	if err != nil {
+		return err
+	}
+	// Smart DNS fallback (split mode): geosite:cn suffixes the
+	// application generated. Absent key or unreadable file means no
+	// smart steering, never a failed start: manual rules and the
+	// mode still place everything.
+	var smart suffixSet
+	smartPath := strings.TrimSpace(doc.Str("android.smart-domains", ""))
+	if smartPath == "" {
+		// Legacy key name: older downloaded cores know it (and ignore
+		// the file), so the app writes the smart table path under it
+		// and an old core still starts, just without smart DNS.
+		smartPath = strings.TrimSpace(doc.Str("android.direct-domains", ""))
+	}
+	if path := smartPath; path != "" {
+		loaded, skipped, lerr := loadSuffixFile(path)
+		if lerr != nil {
+			log.Printf("yamabiko: smart-domains %s not loaded (%v); smart DNS off", path, lerr)
+		} else {
+			smart = loaded
+			log.Printf("yamabiko: smart-domains %d suffixes loaded (%d skipped)", len(smart), skipped)
+		}
+	}
 	for _, key := range []string{"apps.enabled", "names.enabled", "gateway.enabled"} {
 		if doc.Bool(key, false) {
 			log.Printf("yamabiko: %s does not run in android TUN mode and is ignored", key)
 		}
 	}
 	if len(doc.Strs("route.rules")) > 0 {
-		log.Printf("yamabiko: route.rules does not run in android TUN mode and is ignored (android.mode, route.china-direct, route.direct and android.direct-domains are the split here)")
+		log.Printf("yamabiko: route.rules does not run in android TUN mode and is ignored (android.mode, route.china-direct, route.direct and android.rules are the split here)")
 	}
 
 	pre, err := prepareResolving(doc, false, protectedResolve(protect))
@@ -115,7 +140,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 	io := &androidPacketIO{file: file, buf: make([]byte, 65536)}
 
 	mtu := uint32(doc.Int("tun-mtu", 1380))
-	router := newAndroidRouter(mode, cfg.BlockIPv6, androidDirectRanges(doc), suffixes, io.writeBack)
+	router := newAndroidRouter(mode, cfg.BlockIPv6, androidDirectRanges(doc), manual, smart, io.writeBack)
 	io.router = router
 	out := func(pkt []byte) error {
 		router.rewriteInbound(pkt)
@@ -234,8 +259,8 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		defer stopControl()
 		log.Printf("yamabiko: control plane at http://%s/", addr)
 	}
-	log.Printf("yamabiko: android TUN up — mode=%s mtu=%d china-direct=%v direct-domains=%d ipv6=%s exits=%v",
-		mode, mtu, doc.Bool("route.china-direct", true), len(suffixes),
+	log.Printf("yamabiko: android TUN up — mode=%s mtu=%d china-direct=%v manual-rules=%d smart-domains=%d ipv6=%s exits=%v",
+		mode, mtu, doc.Bool("route.china-direct", true), manual.len(), len(smart),
 		map[bool]string{true: "refused", false: "direct"}[cfg.BlockIPv6 && mode != androidDirect], pre.exitNames)
 	if ready != nil {
 		ready()

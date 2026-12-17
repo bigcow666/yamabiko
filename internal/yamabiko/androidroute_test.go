@@ -58,7 +58,7 @@ func ipv6Packet(next byte, src, dst string, payload []byte) []byte {
 	return pkt
 }
 
-func dnsQuestionQ(id uint16, name string, qtype uint16) []byte {
+func dnsQuestion(id uint16, name string, qtype uint16) []byte {
 	msg := make([]byte, 12)
 	binary.BigEndian.PutUint16(msg[0:], id)
 	binary.BigEndian.PutUint16(msg[2:], 0x0100) // RD
@@ -88,7 +88,7 @@ func splitName(name string) []string {
 // dnsAnswer is a response to the question, its A records under a
 // compression pointer to the question name, as resolvers send them.
 func dnsAnswer(id uint16, name string, ttl uint32, addrs ...string) []byte {
-	msg := dnsQuestionQ(id, name, 1)
+	msg := dnsQuestion(id, name, 1)
 	binary.BigEndian.PutUint16(msg[2:], 0x8180) // QR RD RA
 	binary.BigEndian.PutUint16(msg[6:], uint16(len(addrs)))
 	for _, a := range addrs {
@@ -115,7 +115,11 @@ func testRouter(mode androidMode, blockIPv6 bool) (*androidRouter, *recordingInj
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("192.168.0.0/16"),
 	})
-	r := newAndroidRouter(mode, blockIPv6, ranges, suffixSet{"baidu.com": true, "example.cn": true},
+	manual, err := parseManualRules([]string{"suffix,baidu.com,direct"})
+	if err != nil {
+		panic(err)
+	}
+	r := newAndroidRouter(mode, blockIPv6, ranges, manual, suffixSet{"example.cn": true},
 		func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
 	r.direct = direct
 	return r, direct, &back
@@ -250,7 +254,7 @@ func TestAndroidDNSLearning(t *testing.T) {
 
 	// A question about a direct name, addressed to a tunnelled resolver:
 	// steered to the domestic resolver and direct, and remembered under it.
-	q := udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestionQ(0x1234, "www.baidu.com", 1))
+	q := udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestion(0x1234, "www.baidu.com", 1))
 	if r.RouteOutbound(q) {
 		t.Fatal("the DNS question was tunnelled")
 	}
@@ -297,7 +301,7 @@ func TestAndroidDNSLearning(t *testing.T) {
 func TestAndroidDNSLearningRefusals(t *testing.T) {
 	r, _, _ := testRouter(androidSplit, true)
 	ask := func(id uint16, name string, qtype uint16) {
-		r.RouteOutbound(udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestionQ(id, name, qtype)))
+		r.RouteOutbound(udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestion(id, name, qtype)))
 	}
 	answer := func(id uint16, name, addr string) {
 		// From the tunnel resolver: where a question that was not steered
@@ -344,17 +348,21 @@ func TestAndroidDNSLearningRefusals(t *testing.T) {
 	ask(7, "baidu.com", 1)
 	answerDirect(7, "baidu.com", "198.51.100.36")
 	ask(8, "a.b.example.cn", 1)
-	answerDirect(8, "a.b.example.cn", "198.51.100.37")
-	if !learned("198.51.100.36") || !learned("198.51.100.37") {
+	answerDirect(8, "a.b.example.cn", "203.0.113.37")
+	if !learned("198.51.100.36") || !learned("203.0.113.37") {
 		t.Error("a direct name's answer was not learned")
 	}
-	// In global mode nothing is sniffed or learned.
-	gr, _, _ := testRouter(androidGlobal, true)
-	gr.RouteOutbound(udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestionQ(1, "www.baidu.com", 1)))
-	gr.RouteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53000, dnsAnswer(1, "www.baidu.com", 300, "198.51.100.40")))
-	if !gr.RouteOutbound(udpPacket(tunSrc, "198.51.100.40", 42000, 8443, []byte("x"))) {
-		t.Error("global mode learned a direct address")
+	// In global mode a manual direct rule still wins: steered to the
+	// domestic resolver, learned, and placed direct.
+	gr, gdirect, _ := testRouter(androidGlobal, true)
+	if gr.RouteOutbound(udpPacket(tunSrc, "1.1.1.1", 53000, 53, dnsQuestion(1, "www.baidu.com", 1))) {
+		t.Error("global mode tunnelled a manually direct question")
 	}
+	gr.rewriteInbound(udpPacket("223.5.5.5", tunSrc, 53, 53000, dnsAnswer(1, "www.baidu.com", 300, "198.51.100.40")))
+	if gr.RouteOutbound(udpPacket(tunSrc, "198.51.100.40", 42000, 8443, []byte("x"))) {
+		t.Error("global mode did not place a manually direct address direct")
+	}
+	_ = gdirect
 }
 
 func TestAndroidDNSParseMalformed(t *testing.T) {
@@ -368,12 +376,12 @@ func TestAndroidDNSParseMalformed(t *testing.T) {
 		_, _, _, _ = parseDNSResponse(good[:i])
 		_, _, _, _ = parseDNSQuery(good[:i])
 	}
-	loop := dnsQuestionQ(1, "www.baidu.com", 1)
+	loop := dnsQuestion(1, "www.baidu.com", 1)
 	loop[12], loop[13] = 0xC0, 12 // the name points at itself
 	if _, _, _, ok := parseDNSQuery(loop); ok {
 		t.Error("a pointer loop parsed as a question")
 	}
-	reserved := dnsQuestionQ(1, "www.baidu.com", 1)
+	reserved := dnsQuestion(1, "www.baidu.com", 1)
 	reserved[12] = 0x80
 	if _, _, _, ok := parseDNSQuery(reserved); ok {
 		t.Error("a reserved label type parsed as a question")
@@ -404,13 +412,13 @@ func TestIPRanges(t *testing.T) {
 	}
 }
 
-func TestSuffixSetAndLoad(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "direct-domains.txt")
+func TestSuffixSetAndLoad(t *testing.T) { // smart-domains file
+	path := filepath.Join(t.TempDir(), "smart-domains.txt")
 	content := "# a comment\n\nBaidu.COM\n.example.cn. \nwww.example.org # trailing\nnot a name!\nfoo_bar.example\ncom\nbaidu\ncn\n"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	set, skipped, err := loadDirectDomains(path)
+	set, skipped, err := loadSuffixFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +437,7 @@ func TestSuffixSetAndLoad(t *testing.T) {
 			t.Errorf("contains(%q) = %v, want %v", name, got, want)
 		}
 	}
-	if _, _, err := loadDirectDomains(filepath.Join(t.TempDir(), "absent.txt")); err == nil {
+	if _, _, err := loadSuffixFile(filepath.Join(t.TempDir(), "absent.txt")); err == nil {
 		t.Error("a missing file loaded without error")
 	}
 }
@@ -459,7 +467,7 @@ func TestAndroidDNSSteering(t *testing.T) {
 
 	// A foreign name asked of the domestic resolver (the old system-DNS
 	// leak): rewritten to the tunnel resolver and tunnelled.
-	q := udpPacket(tunSrc, "223.5.5.5", 53001, 53, dnsQuestionQ(1, "www.google.com", 1))
+	q := udpPacket(tunSrc, "223.5.5.5", 53001, 53, dnsQuestion(1, "www.google.com", 1))
 	if !r.RouteOutbound(q) {
 		t.Fatal("a foreign question was not tunnelled")
 	}
@@ -474,7 +482,7 @@ func TestAndroidDNSSteering(t *testing.T) {
 
 	// A direct name asked of a foreign resolver: rewritten to the
 	// domestic resolver and direct, the answer restored likewise.
-	q = udpPacket(tunSrc, "8.8.8.8", 53002, 53, dnsQuestionQ(2, "www.baidu.com", 1))
+	q = udpPacket(tunSrc, "8.8.8.8", 53002, 53, dnsQuestion(2, "www.baidu.com", 1))
 	if r.RouteOutbound(q) {
 		t.Fatal("a direct question was tunnelled")
 	}
@@ -495,7 +503,7 @@ func TestAndroidDNSSteering(t *testing.T) {
 
 	// The LAN's own resolver is left alone: placed by address (direct in
 	// split), unrewritten either way.
-	q = udpPacket(tunSrc, "192.168.1.1", 53004, 53, dnsQuestionQ(3, "www.google.com", 1))
+	q = udpPacket(tunSrc, "192.168.1.1", 53004, 53, dnsQuestion(3, "www.google.com", 1))
 	if r.RouteOutbound(q) || dstOf(direct.pkts[len(direct.pkts)-1]) != "192.168.1.1" {
 		t.Fatal("a LAN resolver question was steered or tunnelled in split mode")
 	}
@@ -512,16 +520,21 @@ func TestAndroidDNSSteering(t *testing.T) {
 		t.Fatalf("the TCP DNS reply came from %s, want 223.5.5.5", srcOf(rep))
 	}
 
-	// Global: even a direct name is asked through the tunnel.
+	// Global: a manually direct name is still asked direct (manual
+	// rules override the mode); an unruled name goes through the tunnel.
 	gr, gdirect, _ := testRouter(androidGlobal, true)
-	q = udpPacket(tunSrc, "223.5.5.5", 53006, 53, dnsQuestionQ(4, "www.baidu.com", 1))
-	if !gr.RouteOutbound(q) || dstOf(q) != "1.1.1.1" || len(gdirect.pkts) != 0 {
-		t.Fatalf("global: a question was tunnelled to %s with %d direct, want 1.1.1.1 and none", dstOf(q), len(gdirect.pkts))
+	q = udpPacket(tunSrc, "8.8.8.8", 53006, 53, dnsQuestion(4, "www.baidu.com", 1))
+	if gr.RouteOutbound(q) || len(gdirect.pkts) != 1 || dstOf(gdirect.pkts[0]) != "223.5.5.5" {
+		t.Fatalf("global: a manually direct question was not steered direct")
+	}
+	q = udpPacket(tunSrc, "223.5.5.5", 53006, 53, dnsQuestion(4, "www.google.com", 1))
+	if !gr.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
+		t.Fatalf("global: an unruled question was tunnelled to %s, want 1.1.1.1", dstOf(q))
 	}
 
 	// Direct mode: nothing is steered.
 	dr, ddirect, _ := testRouter(androidDirect, true)
-	q = udpPacket(tunSrc, "223.5.5.5", 53007, 53, dnsQuestionQ(5, "www.google.com", 1))
+	q = udpPacket(tunSrc, "223.5.5.5", 53007, 53, dnsQuestion(5, "www.google.com", 1))
 	if dr.RouteOutbound(q) || dstOf(ddirect.pkts[len(ddirect.pkts)-1]) != "223.5.5.5" {
 		t.Fatal("direct mode steered a question")
 	}
@@ -619,7 +632,7 @@ func TestAndroidIPv6PrivateDirect(t *testing.T) {
 func TestAndroidAAAAAnsweredNoData(t *testing.T) {
 	r, direct, back := testRouter(androidSplit, true)
 	for _, name := range []string{"www.google.com", "www.baidu.com"} {
-		q := udpPacket(tunSrc, "223.5.5.5", 53010, 53, dnsQuestionQ(9, name, 28))
+		q := udpPacket(tunSrc, "223.5.5.5", 53010, 53, dnsQuestion(9, name, 28))
 		if r.RouteOutbound(q) {
 			t.Fatalf("%s: an AAAA question was tunnelled under block", name)
 		}
@@ -641,8 +654,82 @@ func TestAndroidAAAAAnsweredNoData(t *testing.T) {
 	}
 	// route.ipv6 = direct: the question is steered as usual.
 	dr, ddirect, dback := testRouter(androidSplit, false)
-	q := udpPacket(tunSrc, "8.8.8.8", 53011, 53, dnsQuestionQ(10, "www.baidu.com", 28))
+	q := udpPacket(tunSrc, "8.8.8.8", 53011, 53, dnsQuestion(10, "www.baidu.com", 28))
 	if dr.RouteOutbound(q) || len(ddirect.pkts) != 1 || len(*dback) != 0 {
 		t.Fatal("AAAA under ipv6=direct was not steered direct")
+	}
+}
+
+// Manual rules override every mode, and smart DNS is only the
+// fallback under them.
+func TestAndroidManualRulesAndSmart(t *testing.T) {
+	manual, err := parseManualRules([]string{
+		"suffix,proxy.example,proxy",
+		"suffix,block.example,block",
+		"cidr,198.51.100.0/24,direct",
+		"cidr,203.0.113.128/25,block",
+		"cidr,2001:db8::/32,direct",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseManualRules([]string{"cidr,999.0.0.0/24,direct"}); err == nil {
+		t.Error("a bad CIDR rule parsed")
+	}
+	if _, err := parseManualRules([]string{"list,cn.txt,direct"}); err == nil {
+		t.Error("a list rule parsed in android rules")
+	}
+	for _, mode := range []androidMode{androidSplit, androidGlobal, androidDirect} {
+		direct := &recordingInjector{}
+		var back [][]byte
+		ranges := newIPRanges([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")})
+		r := newAndroidRouter(mode, true, ranges, manual, suffixSet{"smart.example": true},
+			func(pkt []byte) error { back = append(back, append([]byte(nil), pkt...)); return nil })
+		r.direct = direct
+		// Manual CIDR direct beats global, block beats the China range.
+		if r.RouteOutbound(udpPacket(tunSrc, "198.51.100.9", 40000, 8443, []byte("x"))) {
+			t.Errorf("%s: manual direct CIDR was tunnelled", mode)
+		}
+		if r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.200", 40001, 443, tcpSYN)) {
+			t.Errorf("%s: manual block CIDR was tunnelled", mode)
+		}
+		if len(back) == 0 || back[len(back)-1][33]&tcpRST == 0 {
+			t.Errorf("%s: blocked TCP got no reset", mode)
+		}
+		// Manual proxy name: DNS through the tunnel, answer learned
+		// into the tunnel even on a China-range address.
+		q := udpPacket(tunSrc, "223.5.5.5", 53000, 53, dnsQuestion(1, "www.proxy.example", 1))
+		if !r.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
+			t.Errorf("%s: manual proxy question not tunnelled to 1.1.1.1", mode)
+		}
+		r.RouteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53000, dnsAnswer(1, "www.proxy.example", 300, "203.0.113.9")))
+		if !r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.9", 40002, 443, tcpSYN)) {
+			t.Errorf("%s: manual proxy address was not tunnelled", mode)
+		}
+		// Manual block name: NODATA, nothing direct or tunnelled.
+		before := len(direct.pkts)
+		q = udpPacket(tunSrc, "8.8.8.8", 53001, 53, dnsQuestion(2, "ads.block.example", 1))
+		if r.RouteOutbound(q) || len(direct.pkts) != before {
+			t.Errorf("%s: blocked name was not answered in place", mode)
+		}
+		// Manual direct IPv6 CIDR beats IPv6 block.
+		u := make([]byte, 8)
+		binary.BigEndian.PutUint16(u[0:], 40000)
+		binary.BigEndian.PutUint16(u[2:], 8443)
+		before = len(direct.pkts)
+		if r.RouteOutbound(ipv6Packet(17, "fd00::2", "2001:db8::1", u)) || len(direct.pkts) != before+1 {
+			t.Errorf("%s: manual direct IPv6 CIDR did not go direct", mode)
+		}
+	}
+	// Smart fallback (split only): a geosite name is asked direct,
+	// a China answer learned direct, a foreign answer learned proxy.
+	r, direct, _ := testRouter(androidSplit, true)
+	q := udpPacket(tunSrc, "8.8.8.8", 53010, 53, dnsQuestion(3, "www.example.cn", 1))
+	if r.RouteOutbound(q) || dstOf(direct.pkts[len(direct.pkts)-1]) != "223.5.5.5" {
+		t.Fatal("smart name was not asked of the domestic resolver")
+	}
+	r.rewriteInbound(udpPacket("223.5.5.5", tunSrc, 53, 53010, dnsAnswer(3, "www.example.cn", 300, "198.51.100.60")))
+	if !r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.60", 40003, 443, tcpSYN)) {
+		t.Error("smart foreign answer was not learned into the tunnel")
 	}
 }

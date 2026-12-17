@@ -93,12 +93,13 @@ type cfgFields struct {
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
 	// [android]: the Android TUN split; absent stays absent, so the
-	// defaults (split, no direct-domains file) hold.
-	AndroidMode    string   `json:"android_mode,omitempty"`
-	AndroidDomains string   `json:"android_direct_domains,omitempty"`
-	SubURL         string   `json:"sub_url"`
-	SubUpdated     string   `json:"sub_updated"`
-	SubNodes       []string `json:"sub_nodes"`
+	// defaults (split, no manual rules) hold.
+	AndroidMode  string   `json:"android_mode,omitempty"`
+	AndroidRules []string `json:"android_rules,omitempty"`
+	AndroidSmart string   `json:"android_smart_domains,omitempty"`
+	SubURL       string   `json:"sub_url"`
+	SubUpdated   string   `json:"sub_updated"`
+	SubNodes     []string `json:"sub_nodes"`
 }
 
 // fieldsFromDoc reads a parsed config into the structured field set.
@@ -172,7 +173,8 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		GatewayEnabled: boolField(d, "gateway.enabled"),
 		GatewayLAN:     strsField(d, "gateway.lan"),
 		AndroidMode:    d.Str("android.mode", ""),
-		AndroidDomains: d.Str("android.direct-domains", ""),
+		AndroidRules:   strsField(d, "android.rules"),
+		AndroidSmart:   d.Str("android.smart-domains", ""),
 		SubURL:         d.Str("subscription.url", ""),
 		SubUpdated:     d.Str("subscription.updated", ""),
 		SubNodes:       d.Strs("subscription.nodes"),
@@ -364,13 +366,16 @@ func composeTOML(f cfgFields, password string) string {
 			fmt.Fprintf(&b, "lan = %s\n", arr(f.GatewayLAN))
 		}
 	}
-	if strings.TrimSpace(f.AndroidMode) != "" || strings.TrimSpace(f.AndroidDomains) != "" {
+	if strings.TrimSpace(f.AndroidMode) != "" || f.AndroidRules != nil || strings.TrimSpace(f.AndroidSmart) != "" {
 		b.WriteString("\n[android]\n")
 		if v := strings.TrimSpace(f.AndroidMode); v != "" {
 			fmt.Fprintf(&b, "mode = %s\n", q(v))
 		}
-		if v := strings.TrimSpace(f.AndroidDomains); v != "" {
-			fmt.Fprintf(&b, "direct-domains = %s\n", q(v))
+		if f.AndroidRules != nil {
+			fmt.Fprintf(&b, "rules = %s\n", arr(f.AndroidRules))
+		}
+		if v := strings.TrimSpace(f.AndroidSmart); v != "" {
+			fmt.Fprintf(&b, "smart-domains = %s\n", q(v))
 		}
 	}
 	if len(f.Lanes) > 0 {

@@ -66,8 +66,8 @@ type Protector interface {
 // protects the core's own sockets from it. The configuration is
 // yamabiko's own TOML without socks-listen (one set is ignored);
 // android.mode in it picks the split — "split" (the default: domestic
-// and direct-domain addresses stay off the tunnel), "global" or
-// "direct" — and android.direct-domains names the direct-domain file.
+// addresses stay off the tunnel), "global" or "direct" — and
+// android.rules carries manual split rules overriding the mode.
 // It returns once the tunnel is established, and returns an error,
 // leaving nothing running, if the configuration is wrong, if a run is
 // going already, or if the tunnel has not come up within twenty

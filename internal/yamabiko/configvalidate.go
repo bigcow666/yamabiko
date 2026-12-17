@@ -29,7 +29,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"subscription.nodes": true,
 		"names.domestic":     true, "names.probe": true,
 		"socks.allow": true, "socks.no-key": true,
-		"gateway.lan": true,
+		"gateway.lan": true, "android.rules": true,
 	}
 	for _, key := range d.Keys() {
 		if !knownKeys[key] && !strings.HasPrefix(key, socksKeysTable) && !strings.HasPrefix(key, lanesTable) {
@@ -153,6 +153,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		return err
 	}
 	if _, err := parseAndroidMode(d.Str("android.mode", "")); err != nil {
+		return err
+	}
+	if _, err := parseManualRules(d.Strs("android.rules")); err != nil {
 		return err
 	}
 	if _, err := dnsServers(d); err != nil {
