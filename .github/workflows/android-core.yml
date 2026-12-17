@@ -34,7 +34,7 @@ jobs:
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date with upstream/main."
           else
-            if ! git merge --no-commit --no-ff upstream/main; then
+            if ! git merge --no-commit --no-ff -X ours upstream/main; then
               echo "::error::Merge conflict syncing upstream/main; resolve manually, not force-pushing."
               git merge --abort || true
               exit 1
