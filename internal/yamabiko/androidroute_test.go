@@ -733,3 +733,200 @@ func TestAndroidManualRulesAndSmart(t *testing.T) {
 		t.Error("smart foreign answer was not learned into the tunnel")
 	}
 }
+
+// GitHub is blacklisted foreign: an updated geosite:cn carrying it must
+// not steer its DNS to the domestic resolver or learn a China mirror
+// answer direct (the smart-DNS github-direct report).
+func TestAndroidSmartGithubNeverDirect(t *testing.T) {
+	direct := &recordingInjector{}
+	ranges := newIPRanges([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")})
+	r := newAndroidRouter(androidSplit, true, ranges, nil,
+		suffixSet{"github.com": true, "example.cn": true},
+		func(pkt []byte) error { return nil })
+	r.direct = direct
+	q := udpPacket(tunSrc, "223.5.5.5", 53020, 53, dnsQuestion(7, "api.github.com", 1))
+	if !r.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
+		t.Fatalf("github question tunnelled to %s, want tunnel to 1.1.1.1", dstOf(q))
+	}
+	if len(direct.pkts) != 0 {
+		t.Fatal("github question went direct")
+	}
+	// A China-range answer is learned into the tunnel, not direct.
+	r.rewriteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53020,
+		dnsAnswer(7, "api.github.com", 300, "203.0.113.9")))
+	if !r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.9", 40010, 443, tcpSYN)) {
+		t.Error("github China-mirror address was placed direct")
+	}
+	if len(direct.pkts) != 0 {
+		t.Error("github flow went direct")
+	}
+	// The generated smart file drops github lines at load, too.
+	path := filepath.Join(t.TempDir(), "smart-domains.txt")
+	if err := os.WriteFile(path, []byte("github.com\napi.github.com\nbaidu.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set, skipped, err := loadSuffixFile(path)
+	if err != nil || skipped != 2 || set.contains("api.github.com") || !set.contains("baidu.com") {
+		t.Errorf("loadSuffixFile github: set=%v skipped=%d err=%v", set, skipped, err)
+	}
+}
+
+// A core restart under the applications (smart DNS toggled, node
+// switched) kills the engine state their pooled TCP sockets were
+// ended in. Their next packet is an orphan: no SYN, connection this
+// router never saw. It must be reset at once so the application
+// reconnects fresh, not blackholed until its own timeout or an
+// application restart.
+func TestAndroidOrphanTCPReset(t *testing.T) {
+	r, direct, back := testRouter(androidSplit, true)
+	// Orphan to a tunnel address: reset, not tunnelled, not direct.
+	if r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.9", 41000, 443, tcpACK)) {
+		t.Fatal("orphan TCP was tunnelled")
+	}
+	if len(direct.pkts) != 0 {
+		t.Fatal("orphan TCP went direct")
+	}
+	if len(*back) != 1 || (*back)[0][33]&tcpRST == 0 || srcOf((*back)[0]) != "198.51.100.9" {
+		t.Fatalf("orphan TCP got no reset from its destination: %v", *back)
+	}
+	// Its retransmit is reset too.
+	if r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.9", 41000, 443, tcpACK)) || len(*back) != 2 {
+		t.Fatal("orphan retransmit was not reset")
+	}
+	// A fresh SYN on the same tuple is a new connection: placed
+	// afresh (tunnel here), and its continuation follows it.
+	if !r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.9", 41000, 443, tcpSYN)) {
+		t.Fatal("fresh SYN on an orphan tuple was not tunnelled")
+	}
+	if !r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.9", 41000, 443, tcpACK)) {
+		t.Fatal("continuation of the fresh connection was reset")
+	}
+	if len(*back) != 2 {
+		t.Fatal("fresh connection got a reset")
+	}
+	// Orphan to a direct-range address: reset, not injected direct.
+	if r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.9", 41001, 443, tcpACK)) {
+		t.Fatal("direct orphan TCP was tunnelled")
+	}
+	if len(direct.pkts) != 0 || len(*back) != 3 || (*back)[2][33]&tcpRST == 0 {
+		t.Fatal("direct orphan TCP was injected or got no reset")
+	}
+	// An orphan reset is dropped silently, never answered.
+	if r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.10", 41002, 443, tcpRST|tcpACK)) || len(*back) != 3 {
+		t.Fatal("orphan RST was answered")
+	}
+	// A connection begun here is no orphan: SYN then ACK, both ways.
+	if !r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.11", 41003, 443, tcpSYN)) ||
+		!r.RouteOutbound(tcpPacket(tunSrc, "198.51.100.11", 41003, 443, tcpACK)) {
+		t.Fatal("a live tunnel connection was reset")
+	}
+	if r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.11", 41004, 443, tcpSYN)) ||
+		r.RouteOutbound(tcpPacket(tunSrc, "203.0.113.11", 41004, 443, tcpACK)) {
+		t.Fatal("a live direct connection was tunnelled")
+	}
+	if len(direct.pkts) != 2 || len(*back) != 3 {
+		t.Fatalf("live connections: direct %d, resets %d, want 2 and 3", len(direct.pkts), len(*back))
+	}
+	// TCP DNS: an orphan is reset; a connection begun here steers
+	// its continuation through the tunnel as before.
+	if r.RouteOutbound(tcpPacket(tunSrc, "8.8.8.8", 41005, 53, tcpACK)) || len(*back) != 4 {
+		t.Fatal("orphan TCP DNS was not reset")
+	}
+	if !r.RouteOutbound(tcpPacket(tunSrc, "8.8.8.8", 41006, 53, tcpSYN)) ||
+		!r.RouteOutbound(tcpPacket(tunSrc, "8.8.8.8", 41006, 53, tcpACK)) {
+		t.Fatal("live TCP DNS was not tunnelled")
+	}
+	if len(*back) != 4 {
+		t.Fatal("live TCP DNS got a reset")
+	}
+	// UDP has no orphan state: placed by address as before.
+	if !r.RouteOutbound(udpPacket(tunSrc, "198.51.100.12", 41007, 8443, []byte("x"))) {
+		t.Fatal("UDP was not tunnelled")
+	}
+}
+
+// Smart DNS off (no table loaded) must not probe or learn: the
+// unknown-name tunnel probe is part of smart, and leaving it running
+// kept classifying addresses after the user turned smart off.
+func TestAndroidSmartOffDoesNotLearn(t *testing.T) {
+	ranges := newIPRanges([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")})
+	for _, smart := range []suffixSet{nil, {"example.cn": true}} {
+		direct := &recordingInjector{}
+		r := newAndroidRouter(androidSplit, true, ranges, nil, smart,
+			func(pkt []byte) error { return nil })
+		r.direct = direct
+		q := udpPacket(tunSrc, "8.8.8.8", 53030, 53, dnsQuestion(11, "www.unknown.example", 1))
+		if !r.RouteOutbound(q) || dstOf(q) != "1.1.1.1" {
+			t.Fatalf("smart=%v: unknown question not tunnelled to 1.1.1.1", smart)
+		}
+		r.rewriteInbound(udpPacket("1.1.1.1", tunSrc, 53, 53030,
+			dnsAnswer(11, "www.unknown.example", 300, "203.0.113.50")))
+		if len(smart) == 0 && len(r.learned) != 0 {
+			t.Errorf("smart off learned %v, want nothing learned", r.learned)
+		}
+		if len(smart) > 0 && len(r.learned) == 0 {
+			t.Error("smart on did not probe-learn the unknown name")
+		}
+	}
+}
+
+// Smart DNS failure: geosite questions to the domestic resolver that
+// keep going unanswered trip smart-dns-failed once, so the app can
+// turn smart off instead of hanging every domestic name. A smart
+// answer resets the count.
+func TestAndroidSmartDnsFailure(t *testing.T) {
+	ask := func(r *androidRouter, id uint16, sport uint16) {
+		q := udpPacket(tunSrc, "8.8.8.8", sport, 53, dnsQuestion(id, "www.example.cn", 1))
+		if r.RouteOutbound(q) {
+			t.Fatal("smart question was tunnelled")
+		}
+	}
+	// Six unanswered, spanning the window: failed.
+	r, _, _ := testRouter(androidSplit, true)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	for i := 0; i < 6; i++ {
+		ask(r, uint16(20+i), uint16(53100+i))
+	}
+	now = now.Add(smartFailSpan + time.Second)
+	r.RouteOutbound(udpPacket(tunSrc, "198.51.100.9", 41010, 8443, []byte("x")))
+	if !r.smartFailed {
+		t.Fatal("six unanswered smart questions did not trip smart-dns-failed")
+	}
+	// One answered of six: the answer resets, five failures remain
+	// under the threshold.
+	r, _, _ = testRouter(androidSplit, true)
+	r.now = func() time.Time { return now }
+	for i := 0; i < 6; i++ {
+		ask(r, uint16(30+i), uint16(53200+i))
+	}
+	r.rewriteInbound(udpPacket("223.5.5.5", tunSrc, 53, 53200,
+		dnsAnswer(30, "www.example.cn", 300, "203.0.113.60")))
+	now = now.Add(smartFailSpan + time.Second)
+	r.RouteOutbound(udpPacket(tunSrc, "198.51.100.9", 41011, 8443, []byte("x")))
+	if r.smartFailed {
+		t.Fatal("a smart answer did not reset the failure count")
+	}
+	if r.smartFailures != 5 {
+		t.Fatalf("smartFailures=%d, want 5", r.smartFailures)
+	}
+	// Smart off: no questions are steered direct, nothing to fail.
+	direct := &recordingInjector{}
+	ranges := newIPRanges([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")})
+	off := newAndroidRouter(androidSplit, true, ranges, nil, nil,
+		func(pkt []byte) error { return nil })
+	off.direct = direct
+	off.now = func() time.Time { return now }
+	for i := 0; i < 6; i++ {
+		q := udpPacket(tunSrc, "8.8.8.8", uint16(53300+i), 53,
+			dnsQuestion(uint16(40+i), "www.example.cn", 1))
+		if !off.RouteOutbound(q) {
+			t.Fatal("smart-off question was not tunnelled")
+		}
+	}
+	now = now.Add(smartFailSpan + time.Second)
+	off.RouteOutbound(udpPacket(tunSrc, "198.51.100.9", 41012, 8443, []byte("x")))
+	if off.smartFailed {
+		t.Fatal("smart off tripped smart-dns-failed")
+	}
+}

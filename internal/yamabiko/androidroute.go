@@ -37,7 +37,28 @@ import (
 //
 // A connection is placed by its first packet and stays where it was placed
 // (the flow table below), so a learned address expiring, or being learned
-// late, never moves a connection under way.
+// late, never moves a connection under way. A TCP packet with no SYN for a
+// connection this router has never seen is an orphan of a previous run:
+// the core was restarted under the applications (a settings change kills
+// and rebuilds the TUN), their pooled sockets still think they are
+// established, and the stream/direct engine state that ended those
+// connections died with the old run. Placing such a packet by address
+// blackholes it — tunnelled as a packet it meets a NAT mapping and a
+// server connection that are not its own, injected direct it meets a
+// netstack with no such connection — and the application hangs on the
+// pooled socket until its own timeout, minutes later, or until the
+// application itself is restarted. It is answered with a reset instead,
+// so the socket dies at once and the application reconnects fresh. The
+// same holds for a connection forgotten after the flow idle bound: a
+// reset and a fresh connection beat a blackhole. Smart DNS failure is
+// reported the same spirit: geosite questions asked of the domestic
+// resolver that keep going unanswered (the resolver unreachable, its
+// answers refused) would hang every domestic name while the tunnel
+// itself is fine, so after enough consecutive failures with no smart
+// answer at all the router logs smart-dns-failed once and the
+// application turns smart DNS off and restarts the core without it.
+// UDP has no such state
+// to orphan — a fresh relay carries it — and is placed as before.
 //
 // Manual rules (android.rules, the route.rules line format:
 // suffix|domain|keyword,NAME,direct|proxy|block and
@@ -139,14 +160,15 @@ var (
 	dnsTunnelResolver = netip.MustParseAddr("1.1.1.1")
 )
 
-// foreignSuffixes never go direct, whatever the generated direct-domain
+// foreignSuffixes never go direct, whatever the generated smart-domain
 // file or the China IP ranges say: updated geosite CN lists carry
-// googleapis.com/gstatic.com/doubleclick.net (their China mirrors), so
-// steering asked 223.5.5.5, learned a 220.181.x mirror address, and
-// placed the flow direct — where UDP 443 was dialled direct and refused
-// in a reconnect loop instead of being refused here to force TCP
-// through the tunnel. These names are always tunnelled and resolved
-// through the tunnel.
+// googleapis.com/gstatic.com/doubleclick.net (their China mirrors) and
+// github.com, so steering asked 223.5.5.5, learned a China mirror
+// address, and placed the flow direct — where UDP 443 was dialled
+// direct and refused in a reconnect loop instead of being refused here
+// to force TCP through the tunnel, and GitHub simply went direct.
+// These names are always tunnelled and resolved through the tunnel,
+// unless a manual rule says otherwise.
 var foreignSuffixes = suffixSet{
 	"google.com": true, "googleapis.com": true, "gstatic.com": true,
 	"googlevideo.com": true, "googleusercontent.com": true,
@@ -154,6 +176,9 @@ var foreignSuffixes = suffixSet{
 	"youtube.com": true, "ytimg.com": true,
 	"facebook.com": true, "fbcdn.net": true, "instagram.com": true,
 	"twitter.com": true, "telegram.org": true,
+	"github.com": true, "githubusercontent.com": true,
+	"githubassets.com": true, "github.io": true, "github.dev": true,
+	"github.blog": true,
 }
 
 func isForeignName(name string) bool { return foreignSuffixes.contains(name) }
@@ -409,12 +434,21 @@ type androidRouter struct {
 	steerSweep time.Time
 	refuseTok  float64 // the refusal rate limit (IPv6 and QUIC), as relay's sink keeps it
 	refuseLast time.Time
+	// Smart-DNS failure accounting: consecutive geosite questions to
+	// the domestic resolver that went unanswered, and when the first
+	// of them was asked. A smart answer resets both. smartFailed is
+	// the once-per-run report latch.
+	smartFailures  int
+	smartFailFirst time.Time
+	smartFailed    bool
+	smartCheckAt   time.Time
 	// Refusal logging aggregate: first refusal of a kind logs at once,
 	// the rest count up for one summary line (see logRefusal).
-	refuseLogAt     time.Time
-	refuseHeldQUIC  int
-	refuseHeldV6    int
-	refuseHeldBlock int
+	refuseLogAt      time.Time
+	refuseHeldQUIC   int
+	refuseHeldV6     int
+	refuseHeldBlock  int
+	refuseHeldOrphan int
 
 	nDirect, nTunnel, nDrop, nLearned    atomic.Uint64
 	nDNSDirect, nDNSTunnel, nQUICRefused atomic.Uint64
@@ -432,7 +466,13 @@ type learnedEntry struct {
 type pendingEntry struct {
 	verdict names.Verdict // None with smart set: classify by answer address
 	smart   bool
-	until   time.Time
+	// smartDirect: a geosite question asked of the domestic resolver,
+	// the ones smart-DNS failure accounting watches. A tunnel probe
+	// failing is the tunnel failing, not smart.
+	smartDirect bool
+	asked       time.Time
+	failCounted bool
+	until       time.Time
 }
 
 func newAndroidRouter(mode androidMode, blockIPv6 bool, ranges *ipRanges, manual *manualRules, smart suffixSet, writeBack func([]byte) error) *androidRouter {
@@ -472,6 +512,20 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		r.nDrop.Add(1) // neither the tunnel nor a dial can carry these
 		return false
 	}
+	// An orphan TCP packet (no SYN, connection never seen: a previous
+	// run's pooled socket) is reset at once, DNS included — see the
+	// package comment. A reset answering a reset is never sent.
+	if orphan, rst := r.tcpOrphan(pkt); orphan {
+		r.nDrop.Add(1)
+		if !rst {
+			r.logRefusal("ORPHAN", dst)
+			if reply := reset4(pkt); reply != nil && r.writeBack != nil {
+				_ = r.writeBack(reply)
+			}
+		}
+		return false
+	}
+	r.checkSmartFailures()
 	// DNS is steered by name, unless a manual address rule names the
 	// resolver itself: that rule is the placement, unsteered.
 	if r.manual.cidrVerdict(dst) == names.None {
@@ -496,6 +550,63 @@ func (r *androidRouter) RouteOutbound(pkt []byte) bool {
 		}
 		return r.toTunnel(pkt)
 	}
+}
+
+// tcpOrphan says whether pkt is a TCP packet with no SYN for a
+// connection this router has never seen — an orphan of a previous run
+// (see the package comment) — and whether it is itself a reset. An
+// orphan is remembered as a closing blocked flow, so its retransmits
+// are reset too without re-deciding, and the sweep forgets it after
+// the closing bound. A known flow's last-seen is refreshed here only
+// for the flows placedVerdict never sees (steered TCP DNS); the rest
+// refresh there as before.
+func (r *androidRouter) tcpOrphan(pkt []byte) (orphan, rst bool) {
+	k, flags, ok := tcpFlow(pkt)
+	if !ok || flags&tcpSYN != 0 {
+		return false, false
+	}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if f := r.flows[k]; f != nil {
+		f.last = now
+		if flags&(tcpFIN|tcpRST) != 0 {
+			f.closing = true
+		}
+		if f.verdict == names.Block && f.closing {
+			// A remembered orphan: still orphan, until the sweep
+			// forgets it and a retransmit is decided afresh.
+			return true, flags&tcpRST != 0
+		}
+		return false, false
+	}
+	if len(r.flows) < maxFlows {
+		r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now}
+	}
+	if now.Sub(r.sweep) >= flowSweep {
+		r.sweepLocked(now)
+	}
+	return true, flags&tcpRST != 0
+}
+
+// recordTCPFlow remembers a TCP connection steerDNS places itself
+// (TCP DNS to the tunnel resolver), so its continuation packets are
+// not mistaken for orphans above.
+func (r *androidRouter) recordTCPFlow(pkt []byte) {
+	k, flags, ok := tcpFlow(pkt)
+	if !ok || flags&tcpSYN == 0 {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if f := r.flows[k]; f == nil || (f.verdict == names.Block && f.closing) {
+		// No flow yet, or only a remembered orphan on this tuple:
+		// this SYN is a fresh connection, not the orphan's.
+		if len(r.flows) < maxFlows || f != nil {
+			r.flows[k] = &flowState{verdict: names.Proxy, last: now}
+		}
+	}
+	r.mu.Unlock()
 }
 
 // refuseBlocked refuses a packet a manual rule blocks: a reset for
@@ -582,6 +693,11 @@ func tcpChecksum(pkt []byte) uint16 {
 // caller to tunnel. Anything else is not handled and is placed by
 // address as before. A manual name rule steers in every mode; without
 // one, split and global tunnel the question and direct mode leaves it.
+// The smart fallback below (geosite names asked domestically, unknown
+// names probed through the tunnel and classified by answer) runs only
+// while a smart table is loaded: with smart DNS off the application
+// writes no table, and no question is probed or learned from — off is
+// off, not merely unsteered.
 func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bool) {
 	if privateRanges.contains(dst) {
 		return false, false // the LAN's own resolver: left alone
@@ -642,18 +758,20 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 			// or foreign answer never drags the flow direct by name
 			// alone. Manual rules above win over this.
 			r.dnsDirect.Query(pkt)
-			r.sniffSmart(pkt)
+			r.sniffSmart(pkt, true)
 			r.nDNSDirect.Add(1)
 			r.nDirect.Add(1)
 			r.direct.Inject(pkt)
 			return true, false
 		}
 		r.dnsTunnel.Query(pkt)
-		if r.mode == androidSplit && parsed {
+		if r.mode == androidSplit && parsed && len(r.smart) > 0 {
 			// Smart probe: an unknown name is resolved through the
 			// tunnel (never in the clear) and its answer classified
-			// per address for the flows that follow.
-			r.sniffSmart(pkt)
+			// per address for the flows that follow. Only while
+			// smart DNS is on (a table is loaded): off must not
+			// keep learning addresses behind the user's back.
+			r.sniffSmart(pkt, false)
 		}
 		r.nDNSTunnel.Add(1)
 		return true, true
@@ -666,6 +784,7 @@ func (r *androidRouter) steerDNS(pkt []byte, dst netip.Addr) (handled, tunnel bo
 		// the whole connection goes to the tunnel resolver rather than
 		// asking a foreign name in the clear.
 		r.sweepSteers()
+		r.recordTCPFlow(pkt)
 		r.dnsTunnel.Query(pkt)
 		r.nDNSTunnel.Add(1)
 		return true, true
@@ -907,6 +1026,14 @@ func (r *androidRouter) placedVerdict(pkt []byte, dst netip.Addr) names.Verdict 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if ok {
+		if f := r.flows[k]; f != nil && f.verdict == names.Block && f.closing &&
+			flags&tcpSYN != 0 && flags&tcpACK == 0 {
+			// A fresh SYN on a remembered orphan's tuple (the
+			// application reconnected at once on the same port):
+			// place it afresh below, not under the orphan's block.
+			// A manually blocked tuple re-decides to block there.
+			delete(r.flows, k)
+		}
 		if f := r.flows[k]; f != nil {
 			f.last = now
 			if flags&(tcpFIN|tcpRST) != 0 {
@@ -940,20 +1067,23 @@ func (r *androidRouter) verdictLocked(dst netip.Addr, now time.Time) names.Verdi
 	if verdict := r.manual.cidrVerdict(dst); verdict != names.None {
 		return verdict
 	}
+	// The foreign blacklist outranks a learned address: a smart answer
+	// that named a China mirror for github.com (learned direct before
+	// the name was blacklisted, or by an old core) must not keep the
+	// flow direct. A manual name rule still wins over the blacklist.
+	// Otherwise the name an address was seen under never places it by
+	// itself: learnNames trusts any answer for display, and a spoofed
+	// one must not move traffic.
+	if e, ok := r.names[dst]; ok && !now.After(e.until) {
+		if isForeignName(e.name) && r.mode != androidDirect && r.manual.nameVerdict(e.name) == names.None {
+			return names.Proxy // a foreign name on a China mirror address still tunnels (and its QUIC is refused)
+		}
+	}
 	if e, ok := r.learned[dst]; ok {
 		if now.After(e.until) {
 			delete(r.learned, dst)
 		} else {
 			return e.verdict
-		}
-	}
-	// The name an address was seen under never places it by itself:
-	// learnNames trusts any answer for display, and a spoofed one
-	// must not move traffic. Only a remembered question's answer
-	// (learned, above) and the foreign blacklist read the name.
-	if e, ok := r.names[dst]; ok && !now.After(e.until) {
-		if isForeignName(e.name) && r.mode != androidDirect && r.manual.nameVerdict(e.name) == names.None {
-			return names.Proxy // a foreign name on a China mirror address still tunnels (and its QUIC is refused)
 		}
 	}
 	switch r.mode {
@@ -1103,21 +1233,25 @@ func (r *androidRouter) logRefusal(kind string, dst netip.Addr) {
 			r.refuseHeldQUIC++
 		case "BLOCK":
 			r.refuseHeldBlock++
+		case "ORPHAN":
+			r.refuseHeldOrphan++
 		default:
 			r.refuseHeldV6++
 		}
 		r.mu.Unlock()
 		return
 	}
-	heldQUIC, heldV6, heldBlock := r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock
-	r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock = 0, 0, 0
+	heldQUIC, heldV6, heldBlock, heldOrphan := r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan
+	r.refuseHeldQUIC, r.refuseHeldV6, r.refuseHeldBlock, r.refuseHeldOrphan = 0, 0, 0, 0
 	r.refuseLogAt = now
 	r.mu.Unlock()
-	if heldQUIC+heldV6+heldBlock > 0 {
-		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
-			heldQUIC, heldV6, heldBlock)
+	if heldQUIC+heldV6+heldBlock+heldOrphan > 0 {
+		log.Printf("[conn] 拒绝聚合: 期间另拒绝 QUIC %d 次, IPv6 %d 次, 手动规则拦截 %d 次, 旧连接重置 %d 次 (ICMP/RST 逼回退, 应用若不回退会一直重连)",
+			heldQUIC, heldV6, heldBlock, heldOrphan)
 	}
-	if kind == "BLOCK" {
+	if kind == "ORPHAN" {
+		log.Printf("[conn] 重置旧连接 tcp %s 原因=核心重启后旧连接已失效 (RST 逼应用重连, 不用重启应用)", dst)
+	} else if kind == "BLOCK" {
 		log.Printf("[conn] 拦截 %s 原因=手动分流规则 block", dst)
 	} else if kind == "QUIC" {
 		log.Printf("[conn] 拒绝 QUIC udp %s:443 原因=隧道方向QUIC拒绝(ICMP port-unreachable) 逼TCP回退", dst)
@@ -1161,7 +1295,7 @@ func (r *androidRouter) sniffQuery(pkt []byte, verdict names.Verdict) {
 // answer cannot move an address.
 // sniffSmart remembers a smart-DNS question (geosite direct or
 // tunnel probe) so its answer can be classified per address.
-func (r *androidRouter) sniffSmart(pkt []byte) {
+func (r *androidRouter) sniffSmart(pkt []byte, direct bool) {
 	src, dst, payload, ok := udpPayload(pkt)
 	if !ok || dst.Port() != 53 {
 		return
@@ -1176,14 +1310,66 @@ func (r *androidRouter) sniffSmart(pkt []byte) {
 		r.sweepLocked(now)
 	}
 	if len(r.pending) < maxPending {
-		r.pending[dnsKey{id, src, dst}] = pendingEntry{smart: true, until: now.Add(pendingTTL)}
+		r.pending[dnsKey{id, src, dst}] = pendingEntry{
+			smart: true, smartDirect: direct, asked: now,
+			until: now.Add(pendingTTL)}
 	}
 	r.mu.Unlock()
 }
 
-func (r *androidRouter) sniffResponse(pkt []byte) {
-	if r.manual.len() == 0 && len(r.smart) == 0 && r.mode != androidSplit {
+// checkSmartFailures counts geosite questions to the domestic
+// resolver still unanswered smartFailAfter after they were asked. A
+// SERVFAIL or NODATA answer carries no A record and never reaches
+// sniffResponse's success reset, so it counts as unanswered here —
+// a handful of genuinely empty names cannot trip the threshold
+// while real answers keep resetting it. At smartFailThreshold
+// consecutive failures spanning smartFailSpan with no smart answer
+// at all, it logs smart-dns-failed once per run; the application
+// turns smart DNS off, prompts, and restarts the core without it.
+// Throttled to once a second; called on the outbound path, so it
+// runs while applications are retrying the failing names.
+const (
+	smartFailAfter     = 6 * time.Second
+	smartFailThreshold = 6
+	smartFailSpan      = 10 * time.Second
+)
+
+func (r *androidRouter) checkSmartFailures() {
+	if len(r.smart) == 0 {
 		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if r.smartFailed || now.Sub(r.smartCheckAt) < time.Second {
+		r.mu.Unlock()
+		return
+	}
+	r.smartCheckAt = now
+	for key, e := range r.pending {
+		if e.smartDirect && !e.failCounted && now.After(e.asked.Add(smartFailAfter)) {
+			e.failCounted = true
+			r.pending[key] = e
+			if r.smartFailures == 0 || e.asked.Before(r.smartFailFirst) {
+				r.smartFailFirst = e.asked
+			}
+			r.smartFailures++
+		}
+	}
+	failed := r.smartFailures >= smartFailThreshold &&
+		!r.smartFailFirst.IsZero() && now.Sub(r.smartFailFirst) >= smartFailSpan
+	failures := r.smartFailures
+	if failed {
+		r.smartFailed = true
+	}
+	r.mu.Unlock()
+	if failed {
+		log.Printf("smart-dns-failed: 智能 DNS 解析失败 (国内解析连续 %d 次无应答), 自动关闭智能 DNS", failures)
+	}
+}
+
+func (r *androidRouter) sniffResponse(pkt []byte) {
+	if r.manual.len() == 0 && len(r.smart) == 0 {
+		return // nothing remembered a question: manual off, smart off
 	}
 	src, dst, payload, ok := udpPayload(pkt)
 	if !ok || src.Port() != 53 {
@@ -1202,6 +1388,12 @@ func (r *androidRouter) sniffResponse(pkt []byte) {
 		return
 	}
 	delete(r.pending, key)
+	if entry.smartDirect {
+		// The domestic resolver answered: smart DNS is alive,
+		// whatever earlier questions went unanswered.
+		r.smartFailures = 0
+		r.smartFailFirst = time.Time{}
+	}
 	if !entry.smart && r.manual.nameVerdict(name) != entry.verdict {
 		return
 	}
@@ -1226,9 +1418,13 @@ func (r *androidRouter) sniffResponse(pkt []byte) {
 			verdict := entry.verdict
 			if entry.smart {
 				// Classify by address: a China/private answer goes
-				// direct, anything else stays in the tunnel.
+				// direct, anything else stays in the tunnel. A
+				// blacklisted foreign name (github.com and kin) is
+				// never learned direct, whatever mirror address a
+				// domestic answer named for it.
 				verdict = names.Proxy
-				if r.ranges.contains(a.addr) || privateRanges.contains(a.addr) {
+				if !isForeignName(name) &&
+					(r.ranges.contains(a.addr) || privateRanges.contains(a.addr)) {
 					verdict = names.Direct
 				}
 			}
