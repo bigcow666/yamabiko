@@ -135,6 +135,31 @@ func runControl(addr string, cli relay.Transport, exits []string, cfgPath string
 	if err != nil {
 		return nil, err
 	}
+	srv := &http.Server{
+		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("yamabiko: control server stopped: %v", err)
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
+}
+
+// newControl is the control plane without its listener: what answers the
+// requests. A run with no address to listen on -- inside a phone's VPN
+// service, where another application could reach a local port -- asks it
+// directly (Tunnel.Control).
+func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) http.Handler {
 	var configMu sync.Mutex // serializes config read-modify-write operations
 	status := func() map[string]any {
 		i := cli.ActiveServer()
@@ -758,24 +783,7 @@ func runControl(addr string, cli relay.Transport, exits []string, cfgPath string
 		}
 	})
 
-	srv := &http.Server{
-		Handler:           localGuard(mux),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("yamabiko: control server stopped: %v", err)
-		}
-	}()
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}, nil
+	return localGuard(mux)
 }
 
 func decodeJSONStrict(b []byte, dst any) error {
