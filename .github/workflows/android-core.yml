@@ -1,5 +1,10 @@
 name: Android core
 
+# Daily: sync this fork with upstream yamabiko, cross-compile the Android
+# arm64 tunnel core (android/yamabiko-proxy wrapper) against the latest
+# upstream yamabiko + tsubasa, and publish it as a release asset
+# (yamabiko-android-arm64) for the Tsubasa Core app to download.
+
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -26,10 +31,22 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/AFK-in-RL/yamabiko.git
           git fetch upstream main
-          if ! git merge --no-edit upstream/main; then
-            echo "::error::Merge conflict syncing upstream/main; resolve manually, not force-pushing."
-            git merge --abort || true
-            exit 1
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+          else
+            if ! git merge --no-commit --no-ff upstream/main; then
+              echo "::error::Merge conflict syncing upstream/main; resolve manually, not force-pushing."
+              git merge --abort || true
+              exit 1
+            fi
+            # Only sync code, not upstream automation: restore our
+            # .github/workflows to HEAD state (keeps android-core.yml,
+            # drops upstream ci.yml/mac.yml changes) so the push never
+            # contains workflow changes the token cannot push.
+            rm -rf .github/workflows
+            git checkout HEAD -- .github/workflows
+            git add -A .github/workflows
+            git commit --no-edit
           fi
           git push origin HEAD:main
 
@@ -42,7 +59,7 @@ jobs:
           TAG="android-$(date -u +%Y%m%d)-${SHORT}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "yamabiko=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists, skipping build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -75,7 +92,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" \
+          gh release create "${{ steps.meta.outputs.tag }}" \
             yamabiko-android-arm64 \
             --title "Android core ${{ steps.meta.outputs.tag }}" \
             --notes "yamabiko ${{ steps.meta.outputs.yamabiko }}
