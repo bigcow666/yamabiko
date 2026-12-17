@@ -76,6 +76,7 @@ jobs:
         id: build
         run: |
           git clone --depth 1 https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+          cp -r patches/tsubasa-files/. ../tsubasa/
           echo "tsubasa=$(git -C ../tsubasa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           mkdir -p cmd/yamabiko-proxy
           cp android/yamabiko-proxy/main.go cmd/yamabiko-proxy/main.go
@@ -87,17 +88,40 @@ jobs:
           file yamabiko-android-arm64
           ls -lh yamabiko-android-arm64
 
+      # TUN integrated core: gomobile bind of ./mobile (StartTun fd-fed
+      # core), published as a bare .so the app downloads and System.load's
+      # in its :tun process. Requires the fork to carry the mobile TUN
+      # sources (mobile.go StartTun, internal/yamabiko/androidtun*.go);
+      # upstream does not have them yet.
+      - name: Build TUN integrated core (.so)
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          gomobile bind -target=android/arm64 -androidapi 26 \
+            -ldflags="-s -w" -o mobile.aar ./mobile
+          mkdir -p aar-x && unzip -q -o mobile.aar -d aar-x
+          cp aar-x/jni/arm64-v8a/libgojni.so yamabiko-tun-arm64.so
+          file yamabiko-tun-arm64.so
+          sha256sum yamabiko-tun-arm64.so yamabiko-android-arm64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh yamabiko-tun-arm64.so
+
       - name: Publish release
         if: steps.meta.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ steps.meta.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
             yamabiko-android-arm64 \
+            yamabiko-tun-arm64.so \
+            SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
             --title "Android core ${{ steps.meta.outputs.tag }}" \
             --notes "yamabiko ${{ steps.meta.outputs.yamabiko }}
           tsubasa ${{ steps.build.outputs.tsubasa }}
 
-          Android arm64 tunnel core for the Tsubasa Core app.
-          Usage: yamabiko-android-arm64 <config.toml>"
+          Android arm64 tunnel cores for the TsuXray app:
+          yamabiko-android-arm64 = SOCKS subprocess core (<config.toml>),
+          yamabiko-tun-arm64.so = gomobile TUN integrated core (System.load)."
