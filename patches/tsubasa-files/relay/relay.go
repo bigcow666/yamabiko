@@ -1904,38 +1904,86 @@ func (c *Client) holdUntilRetune(ctx context.Context, retune time.Duration, base
 	}
 }
 
+// ackIdleAfter is how long application traffic must stay flat before the
+// client's ack loop stretches its tick from pathTick to ackIdleTick, saving
+// idle wakeups. The hysteresis keeps a brief gap between bursts from
+// flapping the tick. Nothing the loop sends is reduced or re-timed in
+// cadence: path keepalives stay due on the same schedule (probeIdle is
+// 5s, so an idle tick lands a due probe at most ackIdleTick late), ACK
+// reports keep their ackEvery cadence, and traffic moving flips the tick
+// back to pathTick at the next wake, at most ackIdleTick later.
+const (
+	ackIdleAfter = 2 * time.Second
+	ackIdleTick  = 100 * time.Millisecond
+)
+
+// ackTickGate picks the ack loop's next tick from the application byte
+// counters (streams and datagrams both count there; keepalives and probes
+// do not move them, so they cannot hold it busy).
+type ackTickGate struct {
+	seen    uint64
+	seenSet bool
+	changed time.Time // when the counter last moved
+}
+
+func (g *ackTickGate) tick(now time.Time, traffic uint64) time.Duration {
+	if !g.seenSet || traffic != g.seen {
+		g.seen, g.seenSet, g.changed = traffic, true, now
+	}
+	if now.Sub(g.changed) >= ackIdleAfter {
+		return ackIdleTick
+	}
+	return pathTick
+}
+
 // ackLoop periodically ACKs what the client has received, so the server can
-// estimate the server->client RTT and delivery rate.
+// estimate the server->client RTT and delivery rate. It also emits the
+// path keepalives that are due; while traffic moves it ticks every
+// pathTick exactly as before, and only stretches the tick once traffic
+// has been flat for ackIdleAfter (see ackTickGate).
 func (c *Client) ackLoop(ctx context.Context) {
-	t := time.NewTicker(pathTick)
-	defer t.Stop()
-	every := c.cfg.ackTicks()
+	ackEvery := c.cfg.ackEvery()
+	var gate ackTickGate
 	var lastPaths string
-	for n := 0; ; n++ {
+	nextAck := time.Now().Add(ackEvery)
+	nextLog := time.Now().Add(pathLogEvery)
+	t := time.NewTimer(pathTick)
+	defer t.Stop()
+	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case now := <-t.C:
 			c.mu.Lock()
 			tun, l := c.tun, c.link
 			c.mu.Unlock()
-			if tun == nil || l == nil {
-				continue
-			}
-			for _, w := range l.PathProbes() {
-				_, _ = tun.Write(w)
-			}
-			if n%every == 0 && l.Received() {
-				for _, w := range l.EncodeAcks() {
+			if tun != nil && l != nil {
+				for _, w := range l.PathProbes() {
 					_, _ = tun.Write(w)
 				}
-			}
-			if l.Multipath() && n%pathLogTicks == pathLogTicks-1 {
-				if line := describePaths(l.Paths()); line != lastPaths {
-					lastPaths = line
-					c.cfg.logf("paths (* carries traffic): %s", line)
+				if !now.Before(nextAck) {
+					// Keep the cadence anchored; a late tick does not
+					// burst catch-up reports.
+					for !nextAck.After(now) {
+						nextAck = nextAck.Add(ackEvery)
+					}
+					if l.Received() {
+						for _, w := range l.EncodeAcks() {
+							_, _ = tun.Write(w)
+						}
+					}
+				}
+				if l.Multipath() && !now.Before(nextLog) {
+					for !nextLog.After(now) {
+						nextLog = nextLog.Add(pathLogEvery)
+					}
+					if line := describePaths(l.Paths()); line != lastPaths {
+						lastPaths = line
+						c.cfg.logf("paths (* carries traffic): %s", line)
+					}
 				}
 			}
+			t.Reset(gate.tick(now, c.up.Load()+c.down.Load()))
 		}
 	}
 }
@@ -1953,11 +2001,8 @@ func (c *Client) Paths() []link.PathStat {
 }
 
 // pathLogEvery is how often an end with several paths says how they stand, when
-// that has changed; pathLogTicks is that in pathTicks.
-const (
-	pathLogEvery = 10 * time.Second
-	pathLogTicks = int(pathLogEvery / pathTick)
-)
+// that has changed.
+const pathLogEvery = 10 * time.Second
 
 // describePaths is one line on a session's paths: which carry the traffic, and
 // the loss and round trip measured on each.

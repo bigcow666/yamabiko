@@ -984,3 +984,31 @@ func TestAndroidOrphanTCP6DirectReset(t *testing.T) {
 		t.Fatalf("live v6 direct-mode: direct %d, want 2", len(direct2.pkts))
 	}
 }
+
+func TestAndroidRefusalTokenBucket(t *testing.T) {
+	now := time.Now()
+	r := &androidRouter{now: func() time.Time { return now }}
+	take := func(n int) int {
+		got := 0
+		for i := 0; i < n; i++ {
+			if r.takeRefusalToken() {
+				got++
+			}
+		}
+		return got
+	}
+	// The whole burst passes at once; the next one is refused.
+	if got := take(refusalBurst + 1); got != refusalBurst {
+		t.Fatalf("burst: %d tokens, want %d", got, refusalBurst)
+	}
+	// One second refills exactly refusalPerSec, no more.
+	now = now.Add(time.Second)
+	if got := take(refusalPerSec + 1); got != refusalPerSec {
+		t.Fatalf("after 1s: %d tokens, want %d", got, refusalPerSec)
+	}
+	// A long idle refills only up to the burst cap.
+	now = now.Add(time.Hour)
+	if got := take(refusalBurst + 1); got != refusalBurst {
+		t.Fatalf("after idle: %d tokens, want cap %d", got, refusalBurst)
+	}
+}

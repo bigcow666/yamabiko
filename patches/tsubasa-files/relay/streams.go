@@ -432,7 +432,7 @@ func (c *Client) OpenUDP(addr string) (DatagramFlow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &watchedFlow{DatagramFlow: f, c: c, cs: cs}, nil
+	return &watchedFlow{DatagramFlow: f, c: c, cs: cs, e: c.noteStreamOpened(cs, addr)}, nil
 }
 
 // OpenStream opens a stream to addr (host:port), which the server connects to.
@@ -450,7 +450,7 @@ func (c *Client) OpenStream(addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &watchedStream{Conn: conn, c: c, cs: cs}, nil
+	return &watchedStream{Conn: conn, c: c, cs: cs, e: c.noteStreamOpened(cs, addr)}, nil
 }
 
 // StreamsOpen counts the streams open on the client's stream connection.
@@ -489,12 +489,21 @@ func (c *Client) streamCounters() (lost, rebuilt uint64, loss float64, dlDirect,
 // state where control traffic (probes, FEC, ACKs, resets) keeps lastRX and
 // lastRecv fresh while no application byte ever comes down:
 //
-//   - Passive watchdog: streamWatchResets resets within streamWatchWindow
-//     with zero successful downlink bytes in the window means the data
-//     plane is dead even though packets flow; rotate the token. Any
-//     successful read clears the count (the plane demonstrably lives), and
-//     a cooldown keeps a genuinely unreachable set of targets — whose dial
-//     failures also arrive as resets — from rotating in a loop.
+//   - Passive watchdog: two kinds of evidence that the data plane is
+//     dead even though packets flow, either of which rotates the token.
+//     Resets: streamWatchResets resets within streamWatchWindow spanning
+//     at least streamWatchTargets distinct targets. Dry opens:
+//     streamWatchDry new streams within streamWatchDryWindow, same target
+//     spread, that wrote a request and got no downlink byte back (still
+//     open past streamWatchDryAge, or closed/reset after
+//     streamWatchDryCloseAge). Both require the window's total downlink
+//     under streamWatchDownBytes: a trickle (a few hundred bytes off one
+//     half-dead stream) must not clear the evidence — only downlink at
+//     kilobyte scale proves the plane lives and clears the counts. The
+//     distinct-target spread keeps one unreachable target (whose dial
+//     failures also arrive as resets) from rotating the token, and a
+//     cooldown keeps a genuinely unreachable set of targets from
+//     rotating in a loop.
 //   - Wake recovery: nothing runs while the process is frozen (no wake
 //     lock, no scheduled wakeup). failoverLoop's 1s ticker notices the
 //     freeze as a wall-clock tick gap on resume. A long gap (past
@@ -521,8 +530,20 @@ func (c *Client) streamCounters() (lost, rebuilt uint64, loss float64, dlDirect,
 //     probe just before a long sleep would swallow the wake recovery.
 const (
 	streamWatchWindow   = 60 * time.Second
-	streamWatchResets   = 10
+	streamWatchResets   = 6
 	streamWatchCooldown = 60 * time.Second
+	// streamWatchDryWindow bounds the dry-open evidence, and
+	// streamWatchDownBytes is the downlink a window must carry before
+	// it counts as proof of life: kilobyte scale, so a trickle off a
+	// half-dead stream cannot clear the watchdog (the 2026-12-18 stall:
+	// one Google stream delivered 1.5KB in 20 minutes while every new
+	// stream got nothing, and each trickle byte reset the old count).
+	streamWatchDryWindow   = 90 * time.Second
+	streamWatchDry         = 5
+	streamWatchTargets     = 2
+	streamWatchDownBytes   = 4096
+	streamWatchDryAge      = 20 * time.Second // open this long, wrote, no byte down: dry
+	streamWatchDryCloseAge = 5 * time.Second  // closed/reset this old with no byte down: dry
 	// streamProbeTimeout bounds one probe target; targets are probed in
 	// parallel, so a dead plane is declared within this, not per target.
 	streamProbeTimeout  = 2 * time.Second
@@ -544,14 +565,52 @@ const (
 // being down does not.
 var streamProbeTargets = []string{"1.1.1.1:53", "8.8.8.8:53"}
 
+// watchEvent is one piece of watchdog evidence against a target.
+type watchEvent struct {
+	at     time.Time
+	target string
+}
+
+// watchEntry tracks one open stream for dry-open evidence.
+type watchEntry struct {
+	cs      *clientStreams
+	target  string
+	opened  time.Time
+	up      atomic.Uint64
+	down    atomic.Uint64
+	counted atomic.Bool // dry evidence already taken from this entry
+	ended   atomic.Bool // noteStreamEnded already ran for this entry
+}
+
 type streamHealth struct {
 	mu          sync.Mutex
-	winStart    time.Time
-	resets      int
-	down        uint64
-	lastFired   time.Time
-	lastProbe   time.Time
-	lastRestart time.Time
+	resetEvents []watchEvent
+	dryEvents   []watchEvent
+	// openQ is the dry-candidate registry in open order. Entries leave
+	// it only from the head, once past streamWatchDryAge, so a scan
+	// costs O(expired) amortised instead of O(open) per new stream or
+	// reset, and idle/stale entries cannot accumulate without bound:
+	// every entry is dropped by the first scan after its dry age,
+	// whatever state it ended in. Guarded by mu.
+	openQ    []*watchEntry
+	openHead int
+	// Downlink proof-of-life accounting is lock-free: noteStreamDown
+	// runs on every stream Read and every datagram, so it must not
+	// take mu (or streamMu), append to a slice, or rescan a window —
+	// under a connection burst that serialised every downlink read in
+	// the process behind one mutex and rescanned up to
+	// streamWatchDownBytes of trickle events per read. It only adds to
+	// downWinBytes; the goroutine that crosses streamWatchDownBytes
+	// claims the total and clears the evidence under mu, once per
+	// kilobyte-scale window. downWinStart (Unix nano, 0 = no window)
+	// bounds the accumulation to streamWatchDryWindow; expiry is
+	// applied in evaluateLocked, off the read path.
+	downCS       atomic.Pointer[clientStreams]
+	downWinStart atomic.Int64
+	downWinBytes atomic.Uint64
+	lastFired    time.Time
+	lastProbe    time.Time
+	lastRestart  time.Time
 	// Wall-clock twins of lastProbe/lastRestart (monotonic reading
 	// stripped). The monotonic clock does not advance while the device
 	// sleeps, so a probe just before a long sleep would still be "in
@@ -575,24 +634,43 @@ type streamHealth struct {
 }
 
 // watchedStream reports a stream's downlink bytes and its reset (once) to
-// the watchdog. Errors pass through unwrapped, so "stream: reset" stays
-// recognisable upstream (connlog classifies it as stream重置).
+// the watchdog, and carries its watchEntry for dry-open evidence. Errors
+// pass through unwrapped, so "stream: reset" stays recognisable upstream
+// (connlog classifies it as stream重置).
 type watchedStream struct {
 	net.Conn
 	c       *Client
 	cs      *clientStreams
+	e       *watchEntry
 	counted atomic.Bool
 }
 
 func (w *watchedStream) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
+		w.e.down.Add(uint64(n))
 		w.c.noteStreamDown(w.cs, n)
 	}
-	if err != nil && errors.Is(err, rstream.ErrReset) && w.counted.CompareAndSwap(false, true) {
-		w.c.noteStreamReset(w.cs)
+	if err != nil {
+		if errors.Is(err, rstream.ErrReset) && w.counted.CompareAndSwap(false, true) {
+			w.c.noteStreamReset(w.cs, w.e.target)
+		}
+		w.c.noteStreamEnded(w.e)
 	}
 	return n, err
+}
+
+func (w *watchedStream) Write(b []byte) (int, error) {
+	n, err := w.Conn.Write(b)
+	if n > 0 {
+		w.e.up.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (w *watchedStream) Close() error {
+	w.c.noteStreamEnded(w.e)
+	return w.Conn.Close()
 }
 
 func (w *watchedStream) CloseWrite() error {
@@ -606,18 +684,36 @@ type watchedFlow struct {
 	DatagramFlow
 	c       *Client
 	cs      *clientStreams
+	e       *watchEntry
 	counted atomic.Bool
 }
 
 func (w *watchedFlow) ReadDatagram() ([]byte, error) {
 	p, err := w.DatagramFlow.ReadDatagram()
 	if len(p) > 0 {
+		w.e.down.Add(uint64(len(p)))
 		w.c.noteStreamDown(w.cs, len(p))
 	}
-	if err != nil && errors.Is(err, rstream.ErrReset) && w.counted.CompareAndSwap(false, true) {
-		w.c.noteStreamReset(w.cs)
+	if err != nil {
+		if errors.Is(err, rstream.ErrReset) && w.counted.CompareAndSwap(false, true) {
+			w.c.noteStreamReset(w.cs, w.e.target)
+		}
+		w.c.noteStreamEnded(w.e)
 	}
 	return p, err
+}
+
+func (w *watchedFlow) SendDatagram(p []byte) error {
+	err := w.DatagramFlow.SendDatagram(p)
+	if err == nil {
+		w.e.up.Add(uint64(len(p)))
+	}
+	return err
+}
+
+func (w *watchedFlow) Close() error {
+	w.c.noteStreamEnded(w.e)
+	return w.DatagramFlow.Close()
 }
 
 func (c *Client) currentStreams() *clientStreams {
@@ -650,67 +746,273 @@ func (c *Client) rotateStreams(expect *clientStreams) bool {
 	return true
 }
 
-func (h *streamHealth) rollLocked(now time.Time) {
-	if h.winStart.IsZero() || now.Sub(h.winStart) > streamWatchWindow {
-		h.winStart, h.resets, h.down = now, 0, 0
+// noteStreamOpened registers a new stream for dry-open evidence and
+// scans the registry: streams opened earlier that wrote a request and
+// still have no downlink past streamWatchDryAge become dry evidence
+// here, since a hung stream itself generates no event to notice it by.
+func (c *Client) noteStreamOpened(cs *clientStreams, target string) *watchEntry {
+	e := &watchEntry{cs: cs, target: target, opened: time.Now()}
+	if c.currentStreams() != cs {
+		return e
 	}
+	now := e.opened
+	h := &c.health
+	h.downCS.Store(cs)
+	h.mu.Lock()
+	h.openQ = append(h.openQ, e)
+	h.scanDryLocked(now)
+	fire, evidence, fires := h.evaluateLocked(now)
+	h.mu.Unlock()
+	if fire {
+		c.fireWatchdog(cs, evidence, fires)
+	}
+	return e
 }
 
-func (c *Client) noteStreamDown(cs *clientStreams, n int) {
-	if c.currentStreams() != cs {
+// noteStreamEnded takes dry evidence from a stream that ended (closed,
+// reset, EOF) having written a request and received nothing, and drops
+// it from the registry. Idempotent per entry.
+func (c *Client) noteStreamEnded(e *watchEntry) {
+	// Read-error then Close (and repeated Close) all land here; only
+	// the first may count evidence or evaluate. The ended mark is set
+	// even for a replaced connection's streams, so the registry scan
+	// can drop them instead of leaking them past every rotation.
+	if e == nil || !e.ended.CompareAndSwap(false, true) {
 		return
 	}
-	c.noteStreamAlive()
-}
-
-// noteStreamAlive records proof the data plane carries bytes: watchdog
-// counting restarts, and the escalation cooldown clears so a plane that
-// recovered and died again escalates without waiting it out.
-func (c *Client) noteStreamAlive() {
+	if c.currentStreams() != e.cs {
+		return
+	}
+	now := time.Now()
 	h := &c.health
 	h.mu.Lock()
-	// A byte down proves the data plane lives: restart the window here, so
-	// only resets after the last successful downlink count, against zero
-	// downlink since.
-	h.winStart, h.resets, h.down = time.Now(), 0, 0
+	if e.down.Load() == 0 && e.up.Load() > 0 &&
+		now.Sub(e.opened) >= streamWatchDryCloseAge &&
+		e.counted.CompareAndSwap(false, true) {
+		h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target})
+	}
+	fire, evidence, fires := h.evaluateLocked(now)
+	h.mu.Unlock()
+	if fire {
+		c.fireWatchdog(e.cs, evidence, fires)
+	}
+}
+
+// streamWatchEvidenceCap bounds each evidence slice. The thresholds
+// are 6 resets / 5 dry opens across 2 targets, so keeping the newest
+// 32 loses nothing the decision can use, and a reset storm inside the
+// cooldown cannot grow the slices (or the per-evaluate scans) without
+// bound.
+const streamWatchEvidenceCap = 32
+
+func appendWatch(events []watchEvent, e watchEvent) []watchEvent {
+	if len(events) >= streamWatchEvidenceCap {
+		copy(events, events[len(events)-streamWatchEvidenceCap+1:])
+		events = events[:streamWatchEvidenceCap-1]
+	}
+	return append(events, e)
+}
+
+// scanDryLocked converts long-open zero-downlink streams that wrote a
+// request into dry evidence, once each. The registry is in open
+// order, so only the expired head is walked; entries still inside
+// their dry age stop the scan. Every expired entry leaves the queue
+// whatever its state — answered, idle-never-wrote, ended, or from a
+// replaced connection — so the registry is bounded by the streams
+// opened within one dry age plus one burst, never by session length.
+func (h *streamHealth) scanDryLocked(now time.Time) {
+	for h.openHead < len(h.openQ) {
+		e := h.openQ[h.openHead]
+		if now.Sub(e.opened) < streamWatchDryAge {
+			break
+		}
+		h.openQ[h.openHead] = nil
+		h.openHead++
+		if e.ended.Load() || e.down.Load() > 0 || e.up.Load() == 0 {
+			continue // ended, proved itself, or idle: not dry evidence
+		}
+		if e.counted.CompareAndSwap(false, true) {
+			h.dryEvents = appendWatch(h.dryEvents, watchEvent{now, e.target})
+		}
+	}
+	if h.openHead == len(h.openQ) {
+		h.openQ, h.openHead = h.openQ[:0], 0
+	} else if h.openHead >= 1024 {
+		copy(h.openQ, h.openQ[h.openHead:])
+		h.openQ, h.openHead = h.openQ[:len(h.openQ)-h.openHead], 0
+	}
+}
+
+func pruneWatch(events []watchEvent, now time.Time, window time.Duration) []watchEvent {
+	cut := now.Add(-window)
+	i := 0
+	for i < len(events) && events[i].at.Before(cut) {
+		i++
+	}
+	return events[i:]
+}
+
+// distinctTargets counts distinct targets up to limit, allocation
+// free: the fire decision only needs to know whether the spread
+// reached streamWatchTargets, and it runs on every evaluate.
+func distinctTargets(events []watchEvent, limit int) int {
+	if len(events) == 0 {
+		return 0
+	}
+	first := events[0].target
+	for _, e := range events[1:] {
+		if e.target != first {
+			if limit <= 2 {
+				return 2
+			}
+			break
+		}
+	}
+	if limit <= 2 {
+		return 1
+	}
+	seen := make(map[string]struct{}, len(events))
+	for _, e := range events {
+		seen[e.target] = struct{}{}
+		if len(seen) >= limit {
+			return len(seen)
+		}
+	}
+	return len(seen)
+}
+
+// evaluateLocked prunes the evidence windows and decides whether the
+// watchdog fires. It does not fire on meaningful downlink in the dry
+// window (that clears the evidence instead), inside the cooldown, or
+// on evidence from a single target. On firing it consumes the
+// evidence and returns a log-ready summary of it.
+func (h *streamHealth) evaluateLocked(now time.Time) (fire bool, evidence string, fires int) {
+	h.resetEvents = pruneWatch(h.resetEvents, now, streamWatchWindow)
+	h.dryEvents = pruneWatch(h.dryEvents, now, streamWatchDryWindow)
+	// Downlink window expiry lives here, off the read path: a trickle
+	// accumulated past the window is discarded, so only kilobyte
+	// scale inside one window ever clears evidence (in
+	// noteStreamDown's claim path). A total at/over the threshold
+	// here means the claim is in flight on another goroutine; either
+	// way the plane just proved itself, so do not fire.
+	if start := h.downWinStart.Load(); start != 0 &&
+		now.UnixNano()-start > int64(streamWatchDryWindow) {
+		h.downWinBytes.Store(0)
+		h.downWinStart.Store(0)
+	}
+	down := h.downWinBytes.Load()
+	if down >= streamWatchDownBytes {
+		return false, "", 0
+	}
+	resetFire := len(h.resetEvents) >= streamWatchResets &&
+		distinctTargets(h.resetEvents, streamWatchTargets) >= streamWatchTargets
+	dryFire := len(h.dryEvents) >= streamWatchDry &&
+		distinctTargets(h.dryEvents, streamWatchTargets) >= streamWatchTargets
+	if !resetFire && !dryFire {
+		return false, "", 0
+	}
+	if now.Sub(h.lastFired) < streamWatchCooldown {
+		return false, "", 0
+	}
+	evidence = fmt.Sprintf("重置%d次/%s(%d个目标) 无下行新连接%d条/%s(%d个目标) 窗口下行%dB(<%dB)",
+		len(h.resetEvents), streamWatchWindow, distinctTargets(h.resetEvents, streamWatchEvidenceCap),
+		len(h.dryEvents), streamWatchDryWindow, distinctTargets(h.dryEvents, streamWatchEvidenceCap),
+		down, streamWatchDownBytes)
+	h.lastFired = now
+	h.resetEvents, h.dryEvents = nil, nil
+	h.watchFires++
+	return true, evidence, h.watchFires
+}
+
+// fireWatchdog rotates the token on watchdog evidence and escalates to
+// the ultimate fallback on a consecutive recurrence, exactly as a
+// manual node switch rebuilds the session.
+func (c *Client) fireWatchdog(cs *clientStreams, evidence string, fires int) {
+	if !c.rotateStreams(cs) {
+		return
+	}
+	c.cfg.logf("stream 看门狗触发: %s, 换新 token 重建 stream 连接", evidence)
+	if fires >= 2 {
+		// Rotating the token already failed to revive the plane
+		// once; do not rotate forever. Escalate to a full session
+		// re-handshake, off the caller's goroutine.
+		c.cfg.logf("stream 看门狗连续第%d次触发且无有意义下行, 升级终极保底整重启", fires)
+		run := c.health.runAsync
+		if run == nil {
+			run = func(f func()) { go f() }
+		}
+		run(func() { c.requestCoreRestart("看门狗连续触发且无有意义下行") })
+	}
+}
+
+// noteStreamDown accounts downlink bytes toward proof of life. It is
+// on every stream Read and every datagram, so the common path is
+// three atomic operations: no mutex, no slice append, no window
+// rescan, no clock read. Only the goroutine whose addition crosses
+// streamWatchDownBytes claims the window total (Swap) and clears the
+// evidence under mu — once per kilobyte-scale window, however many
+// reads it took. A trickle below the threshold just accumulates and
+// clears nothing, exactly as the windowed slice did.
+func (c *Client) noteStreamDown(cs *clientStreams, n int) {
+	h := &c.health
+	if cur := h.downCS.Load(); cur != cs {
+		// Reads only happen on streams noteStreamOpened registered,
+		// which stores cs; a nil slot is the direct-call/test path.
+		// Bytes off a replaced connection never count for its
+		// successor.
+		if cur != nil || !h.downCS.CompareAndSwap(nil, cs) {
+			return
+		}
+	}
+	if h.downWinStart.Load() == 0 {
+		h.downWinStart.CompareAndSwap(0, time.Now().UnixNano())
+	}
+	if h.downWinBytes.Add(uint64(n)) < streamWatchDownBytes {
+		return
+	}
+	if h.downWinBytes.Swap(0) < streamWatchDownBytes {
+		return // another goroutine claimed this window
+	}
+	h.downWinStart.Store(0)
+	// Kilobyte-scale downlink in the window: the plane lives.
+	h.mu.Lock()
+	h.resetEvents, h.dryEvents = nil, nil
 	h.watchFires = 0
 	h.lastRestart = time.Time{}
 	h.lastRestartWall = time.Time{}
 	h.mu.Unlock()
 }
 
-func (c *Client) noteStreamReset(cs *clientStreams) {
+// noteStreamAlive records proof the data plane carries bytes (a probe
+// answer): watchdog counting restarts, and the escalation cooldown
+// clears so a plane that recovered and died again escalates without
+// waiting it out. Ordinary stream reads go through noteStreamDown,
+// where a trickle does not clear anything.
+func (c *Client) noteStreamAlive() {
+	h := &c.health
+	h.downWinBytes.Store(0)
+	h.downWinStart.Store(0)
+	h.mu.Lock()
+	h.resetEvents, h.dryEvents = nil, nil
+	h.watchFires = 0
+	h.lastRestart = time.Time{}
+	h.lastRestartWall = time.Time{}
+	h.mu.Unlock()
+}
+
+func (c *Client) noteStreamReset(cs *clientStreams, target string) {
 	if c.currentStreams() != cs {
 		return
 	}
 	now := time.Now()
 	h := &c.health
 	h.mu.Lock()
-	h.rollLocked(now)
-	h.resets++
-	fire := h.resets >= streamWatchResets && h.down == 0 && now.Sub(h.lastFired) >= streamWatchCooldown
-	resets := h.resets
-	fires := 0
-	if fire {
-		h.lastFired = now
-		h.winStart, h.resets, h.down = now, 0, 0
-		h.watchFires++
-		fires = h.watchFires
-	}
+	h.resetEvents = appendWatch(h.resetEvents, watchEvent{now, target})
+	h.scanDryLocked(now)
+	fire, evidence, fires := h.evaluateLocked(now)
 	h.mu.Unlock()
-	if fire && c.rotateStreams(cs) {
-		c.cfg.logf("stream 看门狗触发: %s内重置%d次且成功下行0, 换新 token 重建 stream 连接", streamWatchWindow, resets)
-		if fires >= 2 {
-			// Rotating the token already failed to revive the plane
-			// once; do not rotate forever. Escalate to a full session
-			// re-handshake, off this Read goroutine.
-			c.cfg.logf("stream 看门狗连续第%d次触发且下行仍为0, 升级终极保底整重启", fires)
-			run := c.health.runAsync
-			if run == nil {
-				run = func(f func()) { go f() }
-			}
-			run(func() { c.requestCoreRestart("看门狗连续触发且下行仍为0") })
-		}
+	if fire {
+		c.fireWatchdog(cs, evidence, fires)
 	}
 }
 

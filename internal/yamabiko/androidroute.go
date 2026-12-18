@@ -925,16 +925,24 @@ func (r *androidRouter) refuse4(pkt []byte) []byte {
 	return nat.Unreachable4(pkt)
 }
 
-// takeRefusalToken is the refusals' shared rate limit: a burst of 64, then
-// 64 a second, as relay's IPv6 sink keeps it.
+// The refusals' shared rate limit: a burst of 64, then 64 a second.
+// A refusal the bucket denies is a silent drop; the app then waits
+// out its own QUIC/IPv6 timeout before falling back to TCP/IPv4.
+const (
+	refusalBurst  = 64 // tokens the bucket holds
+	refusalPerSec = 64 // tokens refilled per second
+)
+
+// takeRefusalToken is the refusals' shared rate limit: a burst of
+// refusalBurst, then refusalPerSec a second.
 func (r *androidRouter) takeRefusalToken() bool {
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.refuseLast.IsZero() {
-		r.refuseTok = 64
-	} else if r.refuseTok += 64 * now.Sub(r.refuseLast).Seconds(); r.refuseTok > 64 {
-		r.refuseTok = 64
+		r.refuseTok = refusalBurst
+	} else if r.refuseTok += refusalPerSec * now.Sub(r.refuseLast).Seconds(); r.refuseTok > refusalBurst {
+		r.refuseTok = refusalBurst
 	}
 	r.refuseLast = now
 	if r.refuseTok < 1 {

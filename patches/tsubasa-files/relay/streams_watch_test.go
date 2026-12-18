@@ -38,9 +38,10 @@ func waitDone(t *testing.T, cs *clientStreams) {
 	}
 }
 
-// The passive watchdog: resets with no successful downlink rotate the
-// token; a byte down clears the count; the cooldown stops a second
-// rotation right after the first.
+// The passive watchdog: resets across targets with no meaningful
+// downlink rotate the token; kilobyte-scale downlink clears the count;
+// the cooldown stops a second rotation right after the first, and a
+// recurrence after it escalates to the ultimate fallback.
 func TestStreamWatchdogRotatesOnResetsWithoutDownlink(t *testing.T) {
 	var logs bytes.Buffer
 	c := watchClient(&logs)
@@ -48,31 +49,33 @@ func TestStreamWatchdogRotatesOnResetsWithoutDownlink(t *testing.T) {
 	var restarts atomic.Int32
 	c.health.restartRequest = func(string) { restarts.Add(1) }
 	cs := c.streamConn()
+	targets := []string{"142.251.153.7:443", "149.154.175.52:443"}
 
 	for i := 0; i < streamWatchResets-1; i++ {
-		c.noteStreamReset(cs)
+		c.noteStreamReset(cs, targets[i%2])
 	}
 	if c.currentStreams() != cs {
 		t.Fatal("watchdog fired below the reset threshold")
 	}
-	// A successful read proves the data plane lives and clears the count.
-	c.noteStreamDown(cs, 100)
+	// Kilobyte-scale downlink proves the plane lives and clears.
+	c.noteStreamDown(cs, streamWatchDownBytes)
 	for i := 0; i < streamWatchResets-1; i++ {
-		c.noteStreamReset(cs)
+		c.noteStreamReset(cs, targets[i%2])
 	}
 	if c.currentStreams() != cs {
-		t.Fatal("watchdog fired despite successful downlink in the window")
+		t.Fatal("watchdog fired despite meaningful downlink in the window")
 	}
-	c.noteStreamReset(cs) // the threshold-th reset since the byte down
+	c.noteStreamReset(cs, targets[0]) // the threshold-th reset since
 	if c.currentStreams() != nil {
-		t.Fatal("watchdog did not rotate at the threshold with zero downlink")
+		t.Fatal("watchdog did not rotate at the threshold")
 	}
 	waitDone(t, cs)
 	if restarts.Load() != 0 {
 		t.Fatal("watchdog escalated to core restart on first firing")
 	}
-	if !strings.Contains(logs.String(), "stream 看门狗触发") {
-		t.Fatalf("watchdog rotation not logged: %q", logs.String())
+	if !strings.Contains(logs.String(), "stream 看门狗触发") ||
+		!strings.Contains(logs.String(), "重置6次") {
+		t.Fatalf("watchdog rotation/evidence not logged: %q", logs.String())
 	}
 
 	// Cooldown: a fresh connection collecting resets at once is not
@@ -82,7 +85,7 @@ func TestStreamWatchdogRotatesOnResetsWithoutDownlink(t *testing.T) {
 		t.Fatal("no fresh connection after watchdog rotation")
 	}
 	for i := 0; i < streamWatchResets; i++ {
-		c.noteStreamReset(cs2)
+		c.noteStreamReset(cs2, targets[i%2])
 	}
 	if c.currentStreams() != cs2 {
 		t.Fatal("watchdog fired again inside its cooldown")
@@ -90,12 +93,11 @@ func TestStreamWatchdogRotatesOnResetsWithoutDownlink(t *testing.T) {
 	c.health.mu.Lock()
 	c.health.lastFired = time.Now().Add(-streamWatchCooldown - time.Second)
 	c.health.mu.Unlock()
-	c.noteStreamReset(cs2)
+	c.noteStreamReset(cs2, targets[0])
 	if c.currentStreams() != nil {
 		t.Fatal("watchdog did not fire after the cooldown")
 	}
-	// Second consecutive firing with zero downlink escalates to the
-	// ultimate fallback instead of rotating tokens forever.
+	// Second consecutive firing escalates instead of rotating forever.
 	if restarts.Load() != 1 {
 		t.Fatalf("watchdog second firing did not request core restart: %d", restarts.Load())
 	}
@@ -106,10 +108,105 @@ func TestStreamWatchdogRotatesOnResetsWithoutDownlink(t *testing.T) {
 	// Resets from a replaced connection never count against its successor.
 	cs3 := c.streamConn()
 	for i := 0; i < streamWatchResets+5; i++ {
-		c.noteStreamReset(cs2)
+		c.noteStreamReset(cs2, targets[i%2])
 	}
 	if c.currentStreams() != cs3 {
 		t.Fatal("stale resets rotated the successor connection")
+	}
+}
+
+// The 2026-12-18 stall: a trickle off one half-dead stream (1.5KB in
+// 20 minutes) cleared the old any-byte watchdog forever. A trickle
+// under the kilobyte threshold must not clear reset evidence.
+func TestStreamWatchdogTrickleDoesNotClear(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	targets := []string{"142.251.153.7:443", "91.108.56.137:443"}
+	for i := 0; i < streamWatchResets-1; i++ {
+		c.noteStreamReset(cs, targets[i%2])
+		c.noteStreamDown(cs, 300) // trickle between resets
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired below threshold")
+	}
+	c.noteStreamReset(cs, targets[1])
+	if c.currentStreams() != nil {
+		t.Fatal("trickle cleared the watchdog; stall would never rotate")
+	}
+	if !strings.Contains(logs.String(), "窗口下行1500B") {
+		t.Fatalf("evidence downlink not logged: %q", logs.String())
+	}
+}
+
+// One unreachable target resetting repeatedly is that target's problem,
+// not a dead plane: no rotation without a second distinct target.
+func TestStreamWatchdogSingleTargetDoesNotFire(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	for i := 0; i < streamWatchResets*3; i++ {
+		c.noteStreamReset(cs, "203.0.113.9:443")
+	}
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on single-target resets")
+	}
+}
+
+// Dry opens: new streams that wrote a request and got no downlink —
+// hung open past the dry age, or ended after the close age — across
+// two targets rotate the token even with no resets at all.
+func TestStreamWatchdogDryOpensRotate(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	targets := []string{"142.251.153.7:443", "149.154.175.52:443"}
+	// Four hung streams, backdated past the dry age, request written.
+	for i := 0; i < streamWatchDry-1; i++ {
+		e := c.noteStreamOpened(cs, targets[i%2])
+		e.opened = time.Now().Add(-streamWatchDryAge - time.Second)
+		e.up.Store(512)
+	}
+	// Opening another stream scans the registry and takes the evidence.
+	c.noteStreamOpened(cs, targets[0])
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired below the dry threshold")
+	}
+	// A fifth dry stream ends after the close age with nothing down.
+	e := c.noteStreamOpened(cs, targets[1])
+	e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+	e.up.Store(512)
+	c.noteStreamEnded(e)
+	if c.currentStreams() != nil {
+		t.Fatal("dry opens did not rotate the token")
+	}
+	if !strings.Contains(logs.String(), "无下行新连接5条") {
+		t.Fatalf("dry evidence not logged: %q", logs.String())
+	}
+}
+
+// Dry candidates that never wrote (idle push connections) or that did
+// receive downlink are not evidence.
+func TestStreamWatchdogDryGuards(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	for i := 0; i < streamWatchDry+3; i++ {
+		e := c.noteStreamOpened(cs, "142.251.153.7:443")
+		e.opened = time.Now().Add(-streamWatchDryAge - time.Second)
+		if i%2 == 0 {
+			e.down.Store(100) // got bytes: not dry
+			e.up.Store(512)
+		} // else never wrote: idle, not dry
+		c.noteStreamEnded(e)
+	}
+	c.noteStreamOpened(cs, "149.154.175.52:443") // trigger a scan
+	if c.currentStreams() != cs {
+		t.Fatal("watchdog fired on idle/answered streams")
 	}
 }
 
@@ -209,7 +306,7 @@ func TestProbeStreamsFailureRotatesAndReprobes(t *testing.T) {
 	}
 	// Probe resets must not feed the passive watchdog.
 	c.health.mu.Lock()
-	resets := c.health.resets
+	resets := len(c.health.resetEvents)
 	c.health.mu.Unlock()
 	if resets != 0 {
 		t.Fatalf("probe resets counted by watchdog: %d", resets)
@@ -478,5 +575,104 @@ func TestRestartCooldownWallClockBypass(t *testing.T) {
 	c.requestCoreRestart("test")
 	if restarts.Load() != 3 {
 		t.Fatalf("restart after successful downlink still cooled down: %d", restarts.Load())
+	}
+}
+
+// Heat regression (2026-12-18, v0.1.9.6): downlink accounting ran on
+// every Read/datagram under both mutexes with a full window rescan,
+// and the dry registry was a map scanned whole on every open/reset
+// whose idle/stale entries never left. The accounting is now atomic
+// accumulation claimed once per kilobyte window, the registry a queue
+// drained from the expired head, evidence capped, and ended
+// idempotent. These bounds are what keep a connection burst from
+// serialising the data plane behind the watchdog.
+func TestStreamWatchdogAccountingBounded(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	targets := []string{"142.251.153.7:443", "91.108.56.137:443"}
+	for i := 0; i < streamWatchResets-1; i++ {
+		c.noteStreamReset(cs, targets[i%2])
+	}
+	// A long trickle of tiny reads accumulates without clearing and
+	// without growing any slice.
+	for i := 0; i < 2000; i++ {
+		c.noteStreamDown(cs, 2) // 4000B total, under the threshold
+	}
+	c.health.mu.Lock()
+	resets := len(c.health.resetEvents)
+	c.health.mu.Unlock()
+	if resets != streamWatchResets-1 || c.currentStreams() != cs {
+		t.Fatalf("trickle cleared or fired: resets=%d", resets)
+	}
+	// Crossing kilobyte scale claims the window and clears once.
+	c.noteStreamDown(cs, 200)
+	c.health.mu.Lock()
+	resets = len(c.health.resetEvents)
+	pending := c.health.downWinBytes.Load()
+	c.health.mu.Unlock()
+	if resets != 0 || pending != 0 {
+		t.Fatalf("kilobyte window not claimed/cleared: resets=%d pending=%d", resets, pending)
+	}
+	// Bytes off a replaced connection do not count for the successor.
+	cs2 := &clientStreams{}
+	for i := 0; i < 100; i++ {
+		c.noteStreamDown(cs2, 100)
+	}
+	if got := c.health.downWinBytes.Load(); got != 0 {
+		t.Fatalf("stale-connection downlink counted: %d", got)
+	}
+	// Reset storm inside the cooldown stays capped.
+	for i := 0; i < 500; i++ {
+		c.noteStreamReset(cs, targets[i%2])
+	}
+	c.health.mu.Lock()
+	n := len(c.health.resetEvents)
+	c.health.mu.Unlock()
+	if n > streamWatchEvidenceCap {
+		t.Fatalf("reset evidence unbounded: %d", n)
+	}
+}
+
+func TestStreamWatchdogRegistryBoundedAndEndedIdempotent(t *testing.T) {
+	var logs bytes.Buffer
+	c := watchClient(&logs)
+	defer c.closeStreams()
+	cs := c.streamConn()
+	// A burst of idle (never-wrote) and ended streams, all backdated
+	// past the dry age: one scan must drain the whole registry, take
+	// no dry evidence from them, and not fire.
+	for i := 0; i < 300; i++ {
+		e := c.noteStreamOpened(cs, "142.251.153.7:443")
+		e.opened = time.Now().Add(-streamWatchDryAge - time.Second)
+		if i%2 == 0 {
+			c.noteStreamEnded(e)
+			c.noteStreamEnded(e) // Read-error then Close: no double count
+		}
+	}
+	c.noteStreamOpened(cs, "149.154.175.52:443") // triggers the scan
+	c.health.mu.Lock()
+	queued := len(c.health.openQ) - c.health.openHead
+	dry := len(c.health.dryEvents)
+	c.health.mu.Unlock()
+	if queued > 1 {
+		t.Fatalf("registry not drained by scan: %d entries left", queued)
+	}
+	if dry != 0 || c.currentStreams() != cs {
+		t.Fatalf("idle/ended streams became dry evidence: dry=%d", dry)
+	}
+	// One dry stream ended repeatedly counts exactly once.
+	e := c.noteStreamOpened(cs, "142.251.153.7:443")
+	e.opened = time.Now().Add(-streamWatchDryCloseAge - time.Second)
+	e.up.Store(512)
+	for i := 0; i < 5; i++ {
+		c.noteStreamEnded(e)
+	}
+	c.health.mu.Lock()
+	dry = len(c.health.dryEvents)
+	c.health.mu.Unlock()
+	if dry != 1 {
+		t.Fatalf("ended not idempotent: dry=%d", dry)
 	}
 }
