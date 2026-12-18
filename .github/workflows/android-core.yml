@@ -23,31 +23,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Sync fork with upstream
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/AFK-in-RL/yamabiko.git
-          git fetch upstream main
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date with upstream/main."
-          else
-            if ! git merge --no-commit --no-ff -X ours upstream/main; then
-              echo "::error::Merge conflict syncing upstream/main; resolve manually, not force-pushing."
-              git merge --abort || true
-              exit 1
-            fi
-            # Only sync code, not upstream automation: restore our
-            # .github/workflows to HEAD state (keeps android-core.yml,
-            # drops upstream ci.yml/mac.yml changes) so the push never
-            # contains workflow changes the token cannot push.
-            rm -rf .github/workflows
-            git checkout HEAD -- .github/workflows
-            git add -A .github/workflows
-            git commit --no-edit
-          fi
-          git push origin HEAD:main
-
       - name: Compute release tag
         id: meta
         env:
@@ -73,7 +48,8 @@ jobs:
         if: steps.meta.outputs.skip != 'true'
         id: build
         run: |
-          git clone --depth 1 https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+          git clone https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+          git -C ../tsubasa checkout 9b0e18664c3ac932afb11e29518c3956bd0d9709
           cp -r patches/tsubasa-files/. ../tsubasa/
           echo "tsubasa=$(git -C ../tsubasa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           mkdir -p cmd/yamabiko-proxy
