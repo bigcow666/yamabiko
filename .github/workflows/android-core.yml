@@ -1,13 +1,11 @@
 name: Android core
 
-# Daily: sync this fork with upstream yamabiko, cross-compile the Android
+# Manual only: sync this fork with upstream yamabiko, cross-compile the Android
 # arm64 tunnel core (android/yamabiko-proxy wrapper) against the latest
 # upstream yamabiko + tsubasa, and publish it as a release asset
 # (yamabiko-android-arm64) for the Tsubasa Core app to download.
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
