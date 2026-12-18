@@ -96,6 +96,7 @@ type Event struct {
 	MaxWire    int
 	Redundancy int
 	LossPPM    int
+	PeerHARQ   bool              // EventFecCfg: the peer's FECCFG says it answers NACKs (HARQ)
 	Status     HopStatus         // EventStatus
 	Nacks      []frame.NackEntry // EventNack
 	Reply      [][]byte          // EventReply: sealed, ready for the wire
@@ -168,14 +169,15 @@ type Link struct {
 
 	// HARQ, off unless EnableHARQ. harqOn and harq are set before use; answered and
 	// harqTokens are guarded by mu, nacks by decodeMu.
-	harqOn     bool
-	harq       HARQConfig
-	peerHARQ   atomic.Bool          // the peer's FECCFG says it answers NACKs
-	answered   map[uint32]int       // per generation: tries of the peer's requests answered
-	harqTokens float64              // repairs HARQ may still spend
-	nacks      map[uint32]nackState // per generation: what this end has asked for
-	nNacks     atomic.Uint64        // NACK entries sent
-	nAnswered  atomic.Uint64        // fresh repairs sent in answer to the peer's NACKs
+	harqOn       bool
+	harq         HARQConfig
+	peerHARQ     atomic.Bool          // the peer's FECCFG says it answers NACKs
+	peerHARQSeen atomic.Bool          // a FECCFG has arrived, so peerHARQ is known, not just unset
+	answered     map[uint32]int       // per generation: tries of the peer's requests answered
+	harqTokens   float64              // repairs HARQ may still spend
+	nacks        map[uint32]nackState // per generation: what this end has asked for
+	nNacks       atomic.Uint64        // NACK entries sent
+	nAnswered    atomic.Uint64        // fresh repairs sent in answer to the peer's NACKs
 
 	// One state per path of the session. A link that was given one wire uses
 	// path 0 alone.
@@ -188,9 +190,10 @@ type Link struct {
 
 	diag *lossdiag.Recorder // optional receive-path loss diagnosis (nil = off)
 
-	nDelivered atomic.Uint64 // application datagrams handed up (received + reconstructed)
-	nRecovered atomic.Uint64 // of those, rebuilt from FEC repairs (loss masked)
-	nFecDelivered atomic.Uint64 // datagrams handed up via FEC generations only (streams bypass FEC)
+	nDelivered      atomic.Uint64 // application datagrams handed up (received + reconstructed)
+	nRecovered      atomic.Uint64 // of those, rebuilt from FEC repairs (loss masked)
+	nFecDelivered   atomic.Uint64 // datagrams handed up via FEC generations only (streams bypass FEC)
+	nPlainDelivered atomic.Uint64 // datagrams handed up outside FEC generations (the downlink account's plain direct)
 
 	nGensSealed    atomic.Uint64 // egress generations closed with repairs
 	nSourcesSealed atomic.Uint64 // the sources in them
@@ -449,8 +452,9 @@ func (l *Link) sealOn(path uint8, pl []byte) []byte {
 // the sum of their rates.
 func (l *Link) MinRTT() time.Duration {
 	var m time.Duration
+	now := time.Now()
 	for _, p := range l.activeStates() {
-		if r := p.est.MinRTT(); r > 0 && (m == 0 || r < m) {
+		if r := plausibleRTT(freshMinRTT(p.est, now)); r > 0 && (m == 0 || r < m) {
 			m = r
 		}
 	}
@@ -1044,6 +1048,13 @@ func (l *Link) HARQStats() (nacks, answered uint64) {
 	return l.nNacks.Load(), l.nAnswered.Load()
 }
 
+// PeerHARQ reports whether the peer's FECCFG says it answers NACKs, and
+// whether any FECCFG has arrived yet: seen=false means the peer's HARQ
+// support is still unknown (no FECCFG received), not that it lacks it.
+func (l *Link) PeerHARQ() (supported, seen bool) {
+	return l.peerHARQ.Load(), l.peerHARQSeen.Load()
+}
+
 // AnswerNack produces fresh repair symbols for generations the peer is still short
 // of, sealed and ready to send. Each try of a request is answered once, so the
 // duplicate copy the peer sends costs nothing. An answer carries what the peer
@@ -1299,8 +1310,10 @@ func (l *Link) route(f frame.Frame) []Event {
 	case frame.TypeShapeCfg:
 		return []Event{{Type: EventShapeCfg, Win: sizing.Window{Lo: int(f.WinLo), Hi: int(f.WinHi)}, MaxWire: int(f.MaxWire)}}
 	case frame.TypeFecCfg:
-		l.peerHARQ.Store(f.FecFlags&frame.FecCfgHARQ != 0)
-		return []Event{{Type: EventFecCfg, Redundancy: int(f.Redundancy), LossPPM: lossQ16ToPPM(f.FecLossQ16)}}
+		peerHARQ := f.FecFlags&frame.FecCfgHARQ != 0
+		l.peerHARQ.Store(peerHARQ)
+		l.peerHARQSeen.Store(true)
+		return []Event{{Type: EventFecCfg, Redundancy: int(f.Redundancy), LossPPM: lossQ16ToPPM(f.FecLossQ16), PeerHARQ: peerHARQ}}
 	case frame.TypeNack:
 		return []Event{{Type: EventNack, Nacks: f.Nacks}}
 	case frame.TypeStatus:
@@ -1418,11 +1431,42 @@ func (l *Link) countFEC(evs []Event, reconstructed, viaFEC bool) {
 			if viaFEC && ev.Type == EventData {
 				l.nFecDelivered.Add(1)
 			}
+			if !viaFEC && ev.Type == EventData {
+				l.nPlainDelivered.Add(1)
+			}
 			if reconstructed {
 				l.nRecovered.Add(1)
 			}
 		}
 	}
+}
+
+// Downlink is this link's share of the downlink account (see
+// internal/stream's ledger for the whole): application datagrams only,
+// stream packets excluded -- the stream layer accounts its own frames, so
+// counting the packets here too would double them. Direct is the plain
+// (non-FEC) datagrams handed up plus the FEC datagrams that arrived as
+// themselves (fecDelivered - fecRecovered); recovered is the FEC
+// reconstructions; missing is the decoder's charged-but-not-handed-up
+// sources (fec.Decoder.Missing). A source arriving late after its
+// generation was charged missing is handed up direct and hands the charge
+// back inside the decoder, so it moves missing to direct and expected --
+// the sum of the three, derived by the caller -- does not move. The
+// snapshot is taken under decodeMu, the lock every count and the decoder
+// itself move under, so the three are read as of one instant.
+func (l *Link) Downlink() (direct, recovered, missing uint64) {
+	l.decodeMu.Lock()
+	defer l.decodeMu.Unlock()
+	fecDelivered, fecRecovered := l.nFecDelivered.Load(), l.nRecovered.Load()
+	direct = l.nPlainDelivered.Load()
+	if fecDelivered > fecRecovered {
+		direct += fecDelivered - fecRecovered
+	}
+	recovered = fecRecovered
+	if l.dec != nil {
+		missing = l.dec.Missing()
+	}
+	return direct, recovered, missing
 }
 
 // FecDelivery reports datagrams handed up via FEC generations and how many
@@ -1448,7 +1492,17 @@ func (l *Link) PacingRate() float64 {
 
 // LastRTT is the most recent RTT sample; Delivery reports total application
 // datagrams handed up and how many of those FEC reconstructed (loss masked).
-func (l *Link) LastRTT() time.Duration { return l.activeStates()[0].est.LastRTT() }
+func (l *Link) LastRTT() time.Duration {
+	// The first active path may hold no sample yet (0) or a freeze artifact
+	// under the plausibility floor while another path measured fine: stats
+	// rtt_ms takes the first presentable sample, 0 when none is.
+	for _, p := range l.activeStates() {
+		if r := plausibleRTT(p.est.LastRTT()); r > 0 {
+			return r
+		}
+	}
+	return 0
+}
 func (l *Link) Delivery() (delivered, recovered uint64) {
 	return l.nDelivered.Load(), l.nRecovered.Load()
 }

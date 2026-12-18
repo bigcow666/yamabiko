@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,6 +144,18 @@ func TestNewRejectsMissingDependencies(t *testing.T) {
 	}
 }
 
+// startRelay registers and runs one relay as the forwarder would.
+func startRelay(t *testing.T, eng *Engine, network string, app net.Conn, dst string, abort func()) chan struct{} {
+	t.Helper()
+	rc := &relayConn{network: network, dst: dst, app: app, abort: abort}
+	if !eng.register(rc) {
+		t.Fatal("register on live engine failed")
+	}
+	done := make(chan struct{})
+	go func() { eng.relay(rc); close(done) }()
+	return done
+}
+
 // TestRelaySplice checks the dial + bidirectional byte splice in isolation.
 func TestRelaySplice(t *testing.T) {
 	appOur, appTheir := net.Pipe()       // appTheir is the "terminated app" side
@@ -154,7 +167,7 @@ func TestRelaySplice(t *testing.T) {
 	}
 	defer eng.Close()
 
-	go eng.relay("tcp", appTheir, "1.2.3.4:80")
+	startRelay(t, eng, "tcp", appTheir, "1.2.3.4:80", nil)
 	if got := <-fd.called; got != "1.2.3.4:80" {
 		t.Fatalf("dialed %q, want 1.2.3.4:80", got)
 	}
@@ -200,8 +213,7 @@ func TestEngineCloseStopsActiveRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { eng.relay("tcp", app, "1.2.3.4:80"); close(done) }()
+	done := startRelay(t, eng, "tcp", app, "1.2.3.4:80", nil)
 	select {
 	case <-fd.called:
 	case <-time.After(time.Second):
@@ -232,8 +244,7 @@ func TestEngineCloseCancelsPendingDial(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	done := make(chan struct{})
-	go func() { eng.relay("tcp", a, "1.2.3.4:80"); close(done) }()
+	done := startRelay(t, eng, "tcp", a, "1.2.3.4:80", nil)
 	select {
 	case <-d.started:
 	case <-time.After(time.Second):
@@ -303,5 +314,121 @@ func TestSpliceReadErrorClosesBothDirections(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("reset connection left opposite copy blocked")
+	}
+}
+
+// Whole-engine close enumerates every live connection — established TCP
+// and UDP alike — aborts (RSTs) each TCP app end, and leaves none
+// registered or running. This is the rebuild/rotation guarantee: no
+// pooled socket survives half-closed.
+func TestEngineCloseAbortsAllConns(t *testing.T) {
+	fd := &fakeDialer{called: make(chan string, 16)}
+	eng, err := New(1500, fd, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aborts atomic.Int32
+	var dones []chan struct{}
+	var peers []net.Conn
+	for i := 0; i < 5; i++ {
+		app, peer := net.Pipe()
+		peers = append(peers, peer)
+		dones = append(dones, startRelay(t, eng, "tcp", app, "1.2.3.4:443",
+			func() { aborts.Add(1) }))
+	}
+	for i := 0; i < 2; i++ {
+		app, peer := net.Pipe()
+		peers = append(peers, peer)
+		dones = append(dones, startRelay(t, eng, "udp", app, "1.2.3.4:53", nil))
+	}
+	defer func() {
+		for _, p := range peers {
+			_ = p.Close()
+		}
+	}()
+	// All seven dialled and spliced.
+	for i := 0; i < 7; i++ {
+		select {
+		case <-fd.called:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d of 7 relays dialled", i)
+		}
+	}
+	eng.mu.Lock()
+	registered := len(eng.conns)
+	eng.mu.Unlock()
+	if registered != 7 {
+		t.Fatalf("registered conns = %d, want 7", registered)
+	}
+	eng.Close()
+	if got := aborts.Load(); got != 5 {
+		t.Fatalf("TCP aborts = %d, want 5 (every TCP app end RST)", got)
+	}
+	for i, done := range dones {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("relay %d still running after engine Close", i)
+		}
+	}
+	eng.mu.Lock()
+	left := len(eng.conns)
+	eng.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d conns still registered after Close", left)
+	}
+}
+
+type errConn struct{ net.Conn }
+
+func (errConn) Read([]byte) (int, error) { return 0, errors.New("stream: reset") }
+
+// A remote dying with an error (token rotation, target reset) aborts
+// the app end (RST), it does not half-close it with FIN.
+func TestSpliceRemoteErrorAbortsApp(t *testing.T) {
+	app, appPeer := net.Pipe()
+	defer appPeer.Close()
+	_, remotePeer := net.Pipe()
+	defer remotePeer.Close()
+	var aborts atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		spliceStats(app, errConn{remotePeer}, 0, func() { aborts.Add(1) })
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("splice did not end on remote error")
+	}
+	if aborts.Load() == 0 {
+		t.Fatal("remote error did not abort (RST) the app end")
+	}
+}
+
+type failDialer struct{}
+
+func (failDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("stream: reset")
+}
+
+// Dial failure after the app handshake completed RSTs the app end.
+func TestRelayDialFailureAbortsApp(t *testing.T) {
+	eng, err := New(1500, failDialer{}, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	app, peer := net.Pipe()
+	defer peer.Close()
+	var aborts atomic.Int32
+	done := startRelay(t, eng, "tcp", app, "1.2.3.4:443", func() { aborts.Add(1) })
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not end on dial failure")
+	}
+	if aborts.Load() != 1 {
+		t.Fatalf("dial failure aborts = %d, want 1", aborts.Load())
 	}
 }

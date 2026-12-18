@@ -15,7 +15,9 @@ import (
 // control plane serves it as JSON (GET /config/fields) so the GUI can render a
 // per-feature form, and accepts it back (POST /config/fields) to compose the
 // TOML. The password is deliberately NOT a field — it is preserved from the
-// existing file on write, so it never round-trips through the UI.
+// existing file on write, so it never round-trips through the UI. The
+// control token is the same: carried unexported so a rewrite preserves it
+// without the form ever seeing it.
 type cfgFields struct {
 	Exits       []string `json:"exits"`
 	Nodes       []string `json:"nodes"` // structured per-node URIs (tsubasa://…)
@@ -100,6 +102,10 @@ type cfgFields struct {
 	SubURL       string   `json:"sub_url"`
 	SubUpdated   string   `json:"sub_updated"`
 	SubNodes     []string `json:"sub_nodes"`
+	// controlToken is the control-token key, preserved across a rewrite
+	// and never served: unexported, so neither direction of the JSON
+	// form carries it.
+	controlToken string
 }
 
 // fieldsFromDoc reads a parsed config into the structured field set.
@@ -180,6 +186,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		SubNodes:       d.Strs("subscription.nodes"),
 		SocksKeys:      socksKeys(d),
 		Lanes:          lanesField(d),
+		controlToken:   d.Str("control-token", ""),
 	}
 }
 
@@ -291,6 +298,9 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if f.Metrics != "" {
 		fmt.Fprintf(&b, "metrics  = %s\n", q(f.Metrics))
+	}
+	if f.controlToken != "" {
+		fmt.Fprintf(&b, "control-token = %s\n", q(f.controlToken))
 	}
 	fmt.Fprintf(&b, "\n[fec]\nenabled = %v\ngen = %d\nmin = %d\n", f.FECEnabled, f.FECGen, f.FECMin)
 	if f.FECTarget != 0 { // unset stays unset, so the default applies

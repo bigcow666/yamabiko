@@ -183,7 +183,7 @@ tun-addr = "10.9.0.2/24"
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestControlFieldsDoesNotOverwriteUnreadableConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestControlFieldsRejectsUnknownJSONField(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

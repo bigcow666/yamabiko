@@ -40,7 +40,7 @@ func TestSubscriptionIsRememberedAndUpdated(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestSwitchToAConfiguredNodeWaitsForARestart(t *testing.T) {
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}
 	// As yamabiko runs with nodes: the one it started on is its only exit.
-	stop, err := runControl(addr, tr, []string{"n1"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, tr, []string{"n1"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestSwitchToAnUnknownExitWithoutNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestControlNames(t *testing.T) {
 	}
 	// Without a desk.
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestControlNames(t *testing.T) {
 	}
 	desk := names.New(names.Options{Rules: rules})
 	addr = freeTCPAddr(t)
-	stop, err = runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, desk, nil)
+	stop, err = runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, desk, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -226,6 +226,8 @@ func classifyClose(network string, r spliceResult, engineStopped bool) (reason s
 		return side + "超时", true
 	case isRefused(err):
 		return "对端拒绝", true // refused/reset are done BY the peer, whichever copy direction noticed first
+	case isStreamReset(err):
+		return "stream重置", true // the stream layer aborted it (server dial failed / zombie session), not an app-side RST
 	case isReset(err):
 		return "对端重置", true
 	default:
@@ -239,6 +241,8 @@ func dialReason(err error) string {
 		return "拨号超时"
 	case isRefused(err):
 		return "拒绝"
+	case isStreamReset(err):
+		return "stream重置"
 	case isReset(err):
 		return "重置"
 	default:
@@ -256,6 +260,14 @@ func isTimeout(err error) bool {
 
 func isRefused(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "connection refused")
+}
+
+// isStreamReset is the relay stream layer's own abort ("stream: reset",
+// internal/stream.ErrReset): the exit could not dial the target, or the
+// stream session is a zombie. Kept apart from a TCP RST so a log full of
+// resets says which side of the splice they came from.
+func isStreamReset(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "stream: reset")
 }
 
 func isReset(err error) bool {

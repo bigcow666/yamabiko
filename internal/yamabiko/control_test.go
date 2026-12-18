@@ -102,7 +102,7 @@ func TestLocalGuardRejectsReboundHost(t *testing.T) {
 
 func TestControlReadEndpointRequiresGET(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestControlReadEndpointRequiresGET(t *testing.T) {
 func TestControlSwitchRequiresPOST(t *testing.T) {
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}
-	stop, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil)
+	stop, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestControlNodesLeavesFakeTCPUnprobed(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestControlNodesUsesGlobalPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestControlNodesChecksPlainExits(t *testing.T) {
 			t.Fatal(err)
 		}
 		addr := freeTCPAddr(t)
-		stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+		stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,7 +398,7 @@ func TestLogRingCutsAnEndlessLine(t *testing.T) {
 
 func TestControlLogs(t *testing.T) {
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestControlQuit(t *testing.T) {
 	}
 	addr := freeTCPAddr(t)
 	asked := make(chan struct{}, 4)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, func() { asked <- struct{}{} })
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, func() { asked <- struct{}{} }, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +498,7 @@ func TestControlQuit(t *testing.T) {
 
 	// With nothing to stop it by, it says so.
 	addr2 := freeTCPAddr(t)
-	stop2, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil)
+	stop2, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,3 +523,96 @@ func TestTheLogReachesTheRingWithoutAStderr(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("the handle is invalid") }
+
+// With a control token configured (the Android runs), every endpoint
+// requires it as a Bearer credential; without one the plane keeps its
+// old behaviour behind localGuard alone.
+func TestControlTokenGuard(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	addr := freeTCPAddr(t)
+	tr := &fakeControlTransport{}
+	stop, err := runControl(addr, tr, []string{"a", "b"}, "", nil, nil, nil, nil, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := &http.Client{Timeout: time.Second}
+	do := func(method, path, auth string) int {
+		req, err := http.NewRequest(method, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain(resp.Body)
+		return resp.StatusCode
+	}
+	for _, path := range []string{"/", "/status", "/healthz", "/metrics", "/logs"} {
+		if code := do(http.MethodGet, path, ""); code != http.StatusUnauthorized {
+			t.Errorf("GET %s without token: %d, want 401", path, code)
+		}
+		if code := do(http.MethodGet, path, "Bearer wrong-token"); code != http.StatusUnauthorized {
+			t.Errorf("GET %s with wrong token: %d, want 401", path, code)
+		}
+		if code := do(http.MethodGet, path, "Bearer "+token); code != http.StatusOK {
+			t.Errorf("GET %s with token: %d, want 200", path, code)
+		}
+	}
+	// Malformed credentials never pass, and a refused switch does not switch.
+	for _, auth := range []string{token, "Bearer", "Bearer " + token + " extra", "Basic " + token} {
+		if code := do(http.MethodPost, "/switch?exit=b", auth); code != http.StatusUnauthorized {
+			t.Errorf("POST /switch with %q: %d, want 401", auth, code)
+		}
+	}
+	if got := tr.switches.Load(); got != 0 {
+		t.Fatalf("unauthenticated /switch called SwitchTo %d times", got)
+	}
+	if code := do(http.MethodPost, "/switch?exit=b", "bearer "+token); code != http.StatusOK {
+		t.Errorf("POST /switch with lowercase bearer scheme: %d, want 200", code)
+	}
+	if got := tr.switches.Load(); got != 1 {
+		t.Fatalf("authenticated /switch called SwitchTo %d times, want 1", got)
+	}
+
+	// Empty token: the old behaviour, no credential asked.
+	addr2 := freeTCPAddr(t)
+	stop2, err := runControl(addr2, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop2()
+	resp, err := client.Get("http://" + addr2 + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /status with no token configured: %d, want 200", resp.StatusCode)
+	}
+}
+
+// control-token is a known scalar key: a configuration carrying it
+// validates, and a rewrite through the fields form preserves it without
+// the JSON form ever carrying it.
+func TestControlTokenConfigKey(t *testing.T) {
+	doc := mustDoc(t, "password = \"pw\"\nserver = \"198.51.100.1:443\"\ntun-addr = \"10.9.0.2/24\"\ncontrol = \"127.0.0.1:9301\"\ncontrol-token = \"0123456789abcdef\"\n")
+	if err := validateYamabikoDoc(doc); err != nil {
+		t.Fatalf("config with control-token rejected: %v", err)
+	}
+	again := mustDoc(t, composeTOML(fieldsFromDoc(doc), "pw"))
+	if got := again.Str("control-token", ""); got != "0123456789abcdef" {
+		t.Fatalf("control-token after fields rewrite = %q, want preserved", got)
+	}
+	b, err := json.Marshal(fieldsFromDoc(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "0123456789abcdef") {
+		t.Fatalf("fields JSON leaks the control token: %s", b)
+	}
+}

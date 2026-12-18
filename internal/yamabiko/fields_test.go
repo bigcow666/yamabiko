@@ -317,6 +317,7 @@ autotune = "1m"
 verbose = true
 metrics = "127.0.0.1:9302"
 control = "127.0.0.1:9301"
+control-token = "0123456789abcdef"
 transport = "tcp"
 tcp-sni = "example.com"
 tcp-insecure = true
@@ -385,7 +386,10 @@ tun-addr = "10.9.0.2/24"
 	// The test's configs must name every key yamabiko knows, or it tests less
 	// than it says.
 	for k := range knownKeys {
-		if k != "server" && !full.Has(k) && !withNodes.Has(k) { // server: the old spelling of exits
+		// server: the old spelling of exits; android.direct-domains:
+		// the old spelling of android.smart-domains, read as a fallback
+		// and not preserved by a rewrite.
+		if k != "server" && k != "android.direct-domains" && !full.Has(k) && !withNodes.Has(k) {
 			t.Errorf("the test config lacks %s", k)
 		}
 	}

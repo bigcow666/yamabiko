@@ -59,7 +59,7 @@ var knownKeys = map[string]bool{
 	"tun-mtu": true, "mtu": true, "window": true, "policy": true,
 	"calibrate": true, "pmtu": true, "keepalive": true, "report": true,
 	"autotune": true, "verbose": true, "metrics": true,
-	"exits": true, "active": true, "control": true, "nodes": true,
+	"exits": true, "active": true, "control": true, "control-token": true, "nodes": true,
 	"fec.enabled": true, "fec.gen": true, "fec.min": true, "fec.target": true, "fec.harq": true,
 	"cc.enabled": true, "cc.compete": true,
 	"obfs.enabled": true, "obfs.prefix": true,
@@ -562,7 +562,10 @@ func Main() {
 		log.Printf("yamabiko: metrics at http://%s/ (Prometheus at /metrics)", addr)
 	}
 	if addr := doc.Str("control", ""); addr != "" {
-		stopControl, err := runControl(addr, live, live.names, path, engine, nsEngine, desk, stop)
+		// No token on the desktop: the panel talks to this plane without
+		// one, and localGuard is its boundary, as before. control-token
+		// is the Android runs' credential (shared loopback there).
+		stopControl, err := runControl(addr, live, live.names, path, engine, nsEngine, desk, stop, "")
 		if err != nil {
 			log.Fatalf("yamabiko: control: %v", err)
 		}

@@ -23,6 +23,7 @@ func TestClassifyClose(t *testing.T) {
 		{"tcp", spliceResult{firstErr: io.EOF}, false, "本端关闭", false},
 		{"tcp", spliceResult{firstFromRemote: true, firstErr: io.EOF}, false, "对端关闭", false},
 		{"tcp", spliceResult{firstFromRemote: true, firstErr: errors.New("read: connection reset by peer")}, false, "对端重置", true},
+		{"tcp", spliceResult{firstFromRemote: true, firstErr: errors.New("stream: reset")}, false, "stream重置", true},
 		{"udp", spliceResult{firstErr: errors.New("read: connection refused")}, false, "对端拒绝", true},
 		{"udp", spliceResult{firstErr: errTimeout{}}, false, "超时回收(UDP静默)", false},
 		{"udp", spliceResult{firstErr: errTimeout{}, down: connLongBytes}, false, "超时回收(UDP静默)", true},

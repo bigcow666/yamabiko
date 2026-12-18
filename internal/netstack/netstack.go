@@ -79,6 +79,7 @@ type Engine struct {
 	cancel    context.CancelFunc
 	mu        sync.Mutex // serializes relay registration with Close
 	relays    sync.WaitGroup
+	conns     map[*relayConn]struct{} // every live relay, for whole-engine close
 	closeOnce sync.Once
 	connLog   atomic.Pointer[connLogger] // nil: no per-connection logging
 
@@ -131,7 +132,8 @@ func New(mtu uint32, dialer Dialer, out func([]byte) error) (*Engine, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &Engine{stack: s, ep: ep, dialer: dialer, out: out, dialTO: 10 * time.Second, ctx: ctx, cancel: cancel}
+	e := &Engine{stack: s, ep: ep, dialer: dialer, out: out, dialTO: 10 * time.Second, ctx: ctx, cancel: cancel,
+		conns: make(map[*relayConn]struct{})}
 
 	tcpFwd := tcp.NewForwarder(s, 0, 2048, e.onTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
@@ -178,16 +180,88 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
-// Close releases the stack.
+// relayConn is one live relay, registered synchronously when its flow
+// is accepted (before its goroutine runs) so Close can enumerate every
+// connection — established, still dialling, or not yet spliced — and
+// end them all: TCP app ends are aborted (RST to the application, so a
+// pooled socket dies at once instead of half-closing on FIN and being
+// reused), remotes are closed.
+type relayConn struct {
+	network string
+	dst     string
+	app     net.Conn
+	abort   func() // TCP only: expedited endpoint teardown (RST)
+	remote  net.Conn
+
+	abortOnce sync.Once
+}
+
+// abortOnceDo sends the reset at most once, however many teardown
+// paths (engine close, splice error, dial failure) race to it.
+func (rc *relayConn) abortOnceDo() {
+	if rc.abort != nil {
+		rc.abortOnce.Do(rc.abort)
+	}
+}
+
+// abortApp ends the app side with a reset when it can, else closes it.
+func (rc *relayConn) abortApp() {
+	rc.abortOnceDo()
+	_ = rc.app.Close()
+}
+
+// Close releases the stack, ending every registered connection first
+// and logging how many there were.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
 		e.cancel()
+		conns := make([]*relayConn, 0, len(e.conns))
+		for rc := range e.conns {
+			conns = append(conns, rc)
+		}
 		e.mu.Unlock()
+		var nTCP, nUDP int
+		for _, rc := range conns {
+			if rc.network == "udp" {
+				nUDP++
+			} else {
+				nTCP++
+			}
+			rc.abortApp()
+			if rc.remote != nil {
+				_ = rc.remote.Close()
+			}
+		}
+		if len(conns) > 0 {
+			log.Printf("[conn] netstack 关闭全部连接 %d 条 (tcp %d 已 RST, udp %d)", len(conns), nTCP, nUDP)
+		}
 		e.ep.Close()
 		e.stack.Close()
 		e.relays.Wait()
 	})
+}
+
+// register records rc as live, or reports the engine already closed
+// (the caller then aborts the app end itself). Registration happens in
+// the forwarder callback, before the relay goroutine starts, so a flow
+// accepted just before Close is still enumerated by it.
+func (e *Engine) register(rc *relayConn) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ctx.Err() != nil {
+		return false
+	}
+	e.conns[rc] = struct{}{}
+	e.relays.Add(1)
+	return true
+}
+
+func (e *Engine) unregister(rc *relayConn) {
+	e.mu.Lock()
+	delete(e.conns, rc)
+	e.mu.Unlock()
+	e.relays.Done()
 }
 
 // Snapshot returns the engine counters.
@@ -204,7 +278,16 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	r.Complete(false)
-	go e.relay("tcp", gonet.NewTCPConn(&wq, ep), dstOf(id))
+	// Keep the endpoint: Abort is the RST the app gets when the remote
+	// side dies (token rotation, core rebuild, dial failure) — a plain
+	// Close is a FIN, and pooled sockets survive FIN half-closed.
+	rc := &relayConn{network: "tcp", dst: dstOf(id),
+		app: gonet.NewTCPConn(&wq, ep), abort: ep.Abort}
+	if !e.register(rc) {
+		rc.abortApp()
+		return
+	}
+	go e.relay(rc)
 }
 
 func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
@@ -214,31 +297,31 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 	if terr != nil {
 		return false
 	}
-	go e.relay("udp", gonet.NewUDPConn(&wq, ep), dstOf(id))
+	rc := &relayConn{network: "udp", dst: dstOf(id), app: gonet.NewUDPConn(&wq, ep)}
+	if !e.register(rc) {
+		_ = rc.app.Close()
+		return true
+	}
+	go e.relay(rc)
 	return true
 }
 
 // relay dials the destination (bound to the physical NIC) and splices it with
-// the terminated app connection.
-func (e *Engine) relay(network string, app net.Conn, dst string) {
-	e.mu.Lock()
-	if e.ctx.Err() != nil {
-		e.mu.Unlock()
-		_ = app.Close()
-		return
-	}
-	e.relays.Add(1)
-	e.mu.Unlock()
-	defer e.relays.Done()
+// the terminated app connection. rc is already registered; relay owns
+// unregistering it.
+func (e *Engine) relay(rc *relayConn) {
+	network, app, dst := rc.network, rc.app, rc.dst
+	defer e.unregister(rc)
 	defer app.Close()
 	// A panic in one flow's relay must not take the whole core (and, on
 	// Android, the :tun process) down with it: log it and drop the flow.
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[conn] relay panic 已兜底 %s %s: %v", network, dst, r)
+			rc.abortApp()
 		}
 	}()
-	stopApp := context.AfterFunc(e.ctx, func() { _ = app.Close() })
+	stopApp := context.AfterFunc(e.ctx, rc.abortApp)
 	defer stopApp()
 	cl := e.connLog.Load()
 	started := time.Now()
@@ -248,9 +331,21 @@ func (e *Engine) relay(network string, app net.Conn, dst string) {
 	if err != nil {
 		e.cDialFail.Add(1)
 		cl.dialFailed(network, dst, err)
+		// The handshake already completed toward the app; a FIN here
+		// reads as an established-then-closed pool entry. RST it, as a
+		// refused connection would.
+		rc.abortApp()
 		return
 	}
+	e.mu.Lock()
+	rc.remote = remote
+	closed := e.ctx.Err() != nil
+	e.mu.Unlock()
 	defer remote.Close()
+	if closed {
+		rc.abortApp()
+		return
+	}
 	stopRemote := context.AfterFunc(e.ctx, func() { _ = remote.Close() })
 	defer stopRemote()
 	if network == "udp" {
@@ -263,7 +358,7 @@ func (e *Engine) relay(network string, app net.Conn, dst string) {
 	if network == "udp" {
 		idle = udpRelayIdle
 	}
-	r := spliceStats(app, remote, idle)
+	r := spliceStats(app, remote, idle, rc.abortOnceDo)
 	cl.closed(network, dst, started, r, e.ctx.Err() != nil)
 }
 
@@ -283,9 +378,14 @@ type spliceResult struct {
 // UDP never signals EOF on its own; TCP (idle == 0) relies on EOF/CloseWrite.
 // TCP has no idle timeout here: a silent long-lived connection stays up until
 // a side closes it or the engine stops.
-func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle) }
+func splice(a, b net.Conn, idle time.Duration) { spliceStats(a, b, idle, nil) }
 
-func spliceStats(a, b net.Conn, idle time.Duration) spliceResult {
+// spliceStats splices a (app side) with b (remote). abortA, when set,
+// ends the app side with a reset on any copy error — the remote dying
+// (stream token rotated, target reset) must kill the pooled app socket
+// at once, not half-close it with FIN for the pool to reuse. A clean
+// remote EOF still half-closes gracefully.
+func spliceStats(a, b net.Conn, idle time.Duration, abortA func()) spliceResult {
 	type dirResult struct {
 		fromRemote bool
 		bytes      int64
@@ -306,6 +406,9 @@ func spliceStats(a, b net.Conn, idle time.Duration) spliceResult {
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[conn] splice panic 已兜底: %v", r)
+				if abortA != nil {
+					abortA()
+				}
 				_ = a.Close()
 				_ = b.Close()
 				done <- dirResult{fromRemote, n, fmt.Errorf("panic: %v", r), last}
@@ -319,6 +422,9 @@ func spliceStats(a, b net.Conn, idle time.Duration) spliceResult {
 				last = time.Now()
 			}
 			if err != nil {
+				if abortA != nil {
+					abortA() // RST the app: remote died, pool must not reuse
+				}
 				_ = a.Close()
 				_ = b.Close()
 				done <- dirResult{fromRemote, n, err, last}

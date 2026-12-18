@@ -237,8 +237,13 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 			router.nDirect.Load(), router.nTunnel.Load(), router.nDrop.Load(), router.nLearned.Load(),
 			router.nDNSDirect.Load(), router.nDNSTunnel.Load(), router.nQUICRefused.Load())
 	}
+	// Loopback is shared with every application on Android, so both
+	// local planes take the app's control-token (when it wrote one) as a
+	// Bearer credential; without one they keep the loopback guard alone,
+	// as a configuration from before the token expects.
+	controlToken := strings.TrimSpace(doc.Str("control-token", ""))
 	if addr := strings.TrimSpace(doc.Str("metrics", "")); addr != "" {
-		stopMetrics, merr := metrics.Serve(addr, client.Stats, client.Hops)
+		stopMetrics, merr := metrics.ServeWithToken(addr, client.Stats, client.Hops, controlToken)
 		if merr != nil {
 			cleanup()
 			return errors.New("metrics: " + merr.Error())
@@ -251,7 +256,7 @@ func RunAndroidTun(ctx context.Context, config []byte, fd int, protect func(fd i
 		if n := client.ServerCount(); n >= 0 && n < len(controlExits) {
 			controlExits = controlExits[:n]
 		}
-		stopControl, cerr := runControl(addr, client, controlExits, "", nil, directEngine, nil, stop)
+		stopControl, cerr := runControl(addr, client, controlExits, "", nil, directEngine, nil, stop, controlToken)
 		if cerr != nil {
 			cleanup()
 			return errors.New("control plane: " + cerr.Error())

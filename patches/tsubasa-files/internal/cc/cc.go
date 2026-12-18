@@ -115,10 +115,11 @@ func (w *windowedMin) add(v time.Duration, now time.Time) time.Duration {
 }
 
 type sendInfo struct {
-	ctr   uint64
-	at    time.Duration // since epoch
-	bytes int32
-	set   bool
+	ctr    uint64
+	at     time.Duration // since epoch, monotonic
+	wallAt int64         // unix nanoseconds, wall clock (the monotonic clock pauses in suspend)
+	bytes  int32
+	set    bool
 }
 
 // sendRing is how many sends are remembered: at 1200 bytes a packet, a third
@@ -144,7 +145,7 @@ func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time) {
 	if e.sent == nil {
 		e.sent = make([]sendInfo, sendRing)
 	}
-	e.sent[ctr%sendRing] = sendInfo{ctr: ctr, at: now.Sub(e.epoch), bytes: int32(bytes), set: true}
+	e.sent[ctr%sendRing] = sendInfo{ctr: ctr, at: now.Sub(e.epoch), wallAt: now.UnixNano(), bytes: int32(bytes), set: true}
 	e.mu.Unlock()
 }
 
@@ -171,7 +172,16 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		// On a path faster than the clocks' steps the difference, or the whole
 		// elapsed time, can come out as nothing; a round trip is never nothing, and
 		// the sample is still one.
-		if elapsed := now.Sub(e.epoch) - si.at; elapsed >= 0 {
+		// A sample whose packet or report crossed a suspend/freeze: the
+		// monotonic elapsed excludes the sleep, so the "round trip" comes
+		// out as the awake time only — milliseconds on a path that takes
+		// hundreds — and then sits in the min window as a fake floor.
+		// The wall clock does not pause; where the two disagree by far
+		// more than a clock step, the sample measures the freeze, not
+		// the path, and is skipped (loss/rate below still count).
+		crossedFreeze := si.wallAt != 0 &&
+			time.Duration(now.UnixNano()-si.wallAt)-(now.Sub(e.epoch)-si.at) > 2*time.Second
+		if elapsed := now.Sub(e.epoch) - si.at; elapsed >= 0 && !crossedFreeze {
 			rtt := max(elapsed-a.Hold, time.Microsecond)
 			sample.RTT = rtt
 			e.lastRTT = rtt
@@ -298,6 +308,16 @@ func (e *Estimator) MinRTT() time.Duration {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.minRTT
+}
+
+// MinRTTSampledAt is when the current minimum was sampled (zero if none).
+// The sample does not expire on its own while no report arrives — across a
+// freeze it can be hours old by the wall clock while the monotonic clock
+// calls it fresh — so display paths check its wall-clock age themselves.
+func (e *Estimator) MinRTTSampledAt() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.minRTTAt
 }
 
 // LastRTT returns the most recent RTT sample (0 if none yet).

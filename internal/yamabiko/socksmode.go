@@ -199,8 +199,19 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 	go watchSocksAccess(ctx, cfgPath, inbound, socksAddr)
 	log.Printf("yamabiko: SOCKS5/HTTP inbound on %s -> tsubasa exit %s (system-proxy mode, no TUN); serves %s", socksAddr, addrs[0], describeSocksAccess(socksAddr, access))
 
+	// The Android proxy run shares loopback with every application, so
+	// its planes take the app's control-token as a Bearer credential.
+	// A desktop socks run writes no token and keeps the old behaviour:
+	// metrics unguarded, control behind localGuard alone.
+	controlToken := strings.TrimSpace(doc.Str("control-token", ""))
 	if addr := strings.TrimSpace(doc.Str("metrics", "")); addr != "" {
-		stopMetrics, err := metrics.Serve(addr, client.Stats, client.Hops)
+		var stopMetrics func()
+		var err error
+		if controlToken != "" {
+			stopMetrics, err = metrics.ServeWithToken(addr, client.Stats, client.Hops, controlToken)
+		} else {
+			stopMetrics, err = metrics.Serve(addr, client.Stats, client.Hops)
+		}
 		if err != nil {
 			return errors.New("metrics: " + err.Error())
 		}
@@ -212,7 +223,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		if n := client.ServerCount(); n >= 0 && n < len(controlExits) {
 			controlExits = controlExits[:n]
 		}
-		stopControl, err := runControl(addr, client, controlExits, cfgPath, nil, nil, nil, stop)
+		stopControl, err := runControl(addr, client, controlExits, cfgPath, nil, nil, nil, stop, controlToken)
 		if err != nil {
 			return errors.New("control plane: " + err.Error())
 		}

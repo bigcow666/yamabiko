@@ -956,9 +956,7 @@ func (r *androidRouter) route6(pkt []byte) bool {
 		// falls through to the mode's IPv6 handling below.
 		switch r.manual.cidrVerdict(dst) {
 		case names.Direct:
-			r.nDirect.Add(1)
-			r.direct.Inject(pkt)
-			return false
+			return r.injectDirect6(pkt, dst)
 		case names.Block:
 			r.nDrop.Add(1)
 			r.logRefusal("BLOCK", dst)
@@ -968,9 +966,7 @@ func (r *androidRouter) route6(pkt []byte) bool {
 			return false
 		}
 		if r.mode == androidDirect || !r.blockIPv6 || isPrivate6(dst) {
-			r.nDirect.Add(1)
-			r.direct.Inject(pkt)
-			return false
+			return r.injectDirect6(pkt, dst)
 		}
 	} else if r.mode == androidDirect || !r.blockIPv6 {
 		r.nDirect.Add(1)
@@ -984,6 +980,63 @@ func (r *androidRouter) route6(pkt []byte) bool {
 	if reply := r.refuse6(pkt); reply != nil && r.writeBack != nil {
 		_ = r.writeBack(reply)
 	}
+	return false
+}
+
+// injectDirect6 hands an IPv6 packet to the direct engine, with the
+// same orphan rule as IPv4: a TCP packet with no SYN for a connection
+// this router never saw is a previous run's pooled socket (core
+// rebuilt under the applications) and is reset at once, not injected
+// into a netstack that has no such connection to blackhole it. A SYN
+// records the flow so its continuation is known. (Block mode needs no
+// help: refuse6 already resets. Extension headers tcpFlow cannot read
+// are injected as before.)
+func (r *androidRouter) injectDirect6(pkt []byte, dst netip.Addr) bool {
+	if k, flags, ok := tcpFlow(pkt); ok {
+		now := r.now()
+		r.mu.Lock()
+		f := r.flows[k]
+		switch {
+		case flags&tcpSYN != 0 && flags&tcpACK == 0:
+			// Fresh connection (or a reconnect on a remembered
+			// orphan's tuple): record it and inject.
+			if len(r.flows) < maxFlows || f != nil {
+				r.flows[k] = &flowState{stream: true, verdict: names.Direct, last: now}
+			}
+		case f == nil:
+			if len(r.flows) < maxFlows {
+				r.flows[k] = &flowState{verdict: names.Block, closing: true, last: now}
+			}
+			r.mu.Unlock()
+			r.nDrop.Add(1)
+			if flags&tcpRST == 0 {
+				r.logRefusal("ORPHAN", dst)
+				if reply := nat.Reset6(pkt); reply != nil && r.writeBack != nil {
+					_ = r.writeBack(reply)
+				}
+			}
+			return false
+		case f.verdict == names.Block && f.closing:
+			f.last = now
+			r.mu.Unlock()
+			r.nDrop.Add(1)
+			if flags&tcpRST == 0 {
+				r.logRefusal("ORPHAN", dst)
+				if reply := nat.Reset6(pkt); reply != nil && r.writeBack != nil {
+					_ = r.writeBack(reply)
+				}
+			}
+			return false
+		default:
+			f.last = now
+			if flags&(tcpFIN|tcpRST) != 0 {
+				f.closing = true
+			}
+		}
+		r.mu.Unlock()
+	}
+	r.nDirect.Add(1)
+	r.direct.Inject(pkt)
 	return false
 }
 

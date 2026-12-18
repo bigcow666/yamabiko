@@ -379,8 +379,16 @@ func (a *fecAdaptLog) report(cfg Config, l *link.Link, who string, loss float64,
 		overhead = 100 * float64(dr) / float64(ds)
 	}
 	nacks, answered := l.HARQStats()
-	cfg.logf("fec: %s session %d: inbound loss %.2f%% over %d symbols, generations ~%d sources -> asking the peer for %d repairs/gen | egress: %.2f repairs/gen over %d generations of %d sources (%.1f%% repair overhead), peer asks %d | harq: %d NACK entries sent, %d repairs answered",
-		who, l.ID(), 100*loss, symbols, k, r, per, dg, ds, overhead, l.Redundancy(), nacks, answered)
+	peerHARQ, peerHARQSeen := l.PeerHARQ()
+	peerHARQState := "unknown(no FECCFG yet)"
+	if peerHARQSeen {
+		peerHARQState = "false"
+		if peerHARQ {
+			peerHARQState = "true"
+		}
+	}
+	cfg.logf("fec: %s session %d: inbound loss %.2f%% over %d symbols, generations ~%d sources -> asking the peer for %d repairs/gen | egress: %.2f repairs/gen over %d generations of %d sources (%.1f%% repair overhead), peer asks %d | harq: %d NACK entries sent, %d repairs answered, peerHARQ=%s",
+		who, l.ID(), 100*loss, symbols, k, r, per, dg, ds, overhead, l.Redundancy(), nacks, answered, peerHARQState)
 }
 
 func (c Config) idle() time.Duration {
@@ -1407,13 +1415,14 @@ type Client struct {
 
 	hsMu sync.Mutex // serializes (re)handshakes so failover and auth-recovery don't race
 
-	obf         *obfs.Obfuscator // owned outer obfuscator (nil if Config.Obfs off); reused across re-handshakes so an autotuned shaping mode persists
-	autoFecMin  atomic.Int64     // autotuner's FEC redundancy floor (0 = use cfg default)
-	useFakeTCP  atomic.Bool      // transport=auto: the wire was switched to fake-TCP after UDP looked scrubbed
-	probeOK     atomic.Bool      // transport=auto: the in-flight fake-TCP probe completed its handshake
-	started     atomic.Bool      // Start is one-shot; duplicate starts would create competing app readers
-	lifecycleMu sync.Mutex
-	runDone     chan struct{} // closed after every goroutine from the current Start has stopped
+	obf           *obfs.Obfuscator // owned outer obfuscator (nil if Config.Obfs off); reused across re-handshakes so an autotuned shaping mode persists
+	autoFecMin    atomic.Int64     // autotuner's FEC redundancy floor (0 = use cfg default)
+	useFakeTCP    atomic.Bool      // transport=auto: the wire was switched to fake-TCP after UDP looked scrubbed
+	probeOK       atomic.Bool      // transport=auto: the in-flight fake-TCP probe completed its handshake
+	started       atomic.Bool      // Start is one-shot; duplicate starts would create competing app readers
+	peerHARQState atomic.Int32     // last FECCFG HARQ announcement logged: 0 unknown, 1 not supported, 2 supported
+	lifecycleMu   sync.Mutex
+	runDone       chan struct{} // closed after every goroutine from the current Start has stopped
 
 	mu        sync.Mutex
 	serverIdx int
@@ -1437,6 +1446,7 @@ type Client struct {
 
 	streamMu sync.Mutex
 	streams  *clientStreams // the stream connection, once a stream was opened
+	health   streamHealth   // stream watchdog / probe state (streams.go)
 
 	traffic // the application's bytes in and out
 }
@@ -1964,7 +1974,11 @@ func describePaths(paths []link.PathStat) string {
 		switch {
 		case p.Dead:
 			b.WriteString(" dead")
-		case !p.Known:
+		case !p.Known || p.MinRTT < 10*time.Millisecond:
+			// Loss may be known before any RTT report lands, after the
+			// last sample went stale across a freeze, or the only sample
+			// is a sub-10ms freeze artifact: that is "measuring", never
+			// a 0ms (or <1ms) round trip.
 			b.WriteString(" measuring")
 		default:
 			fmt.Fprintf(&b, " %.1f%% %dms", 100*p.Loss, p.MinRTT.Milliseconds())
@@ -1988,10 +2002,21 @@ type Stats struct {
 	// packets it found lost on the way out (and sent again), packets it
 	// rebuilt from the peer's tail repairs, and the share of its packets
 	// lost lately, as its sender-side fate sharing measures it.
-	StreamLost, StreamRebuilt uint64
+	StreamLost, StreamRebuilt  uint64
 	FecDelivered, FecRecovered uint64 // FEC-generation datagrams only (streams bypass FEC)
-	FecLoss float64 // FEC source loss estimate (datagrams only)
-	StreamLoss                float64
+	// The downlink account: every application data packet classified
+	// once, the stream connection's frames and datagrams plus the
+	// link's FEC and plain datagrams. DlExpected == DlDirect +
+	// DlRecovered + DlMissing at every instant; expected is entered
+	// only as a packet is classified direct, recovered (FEC or tail
+	// reconstruction, or a retransmission filling a known hole), or
+	// missing (a stream hole past its grace or open at reset/close, or
+	// an FEC source short at its generation's finalize). Like
+	// Delivered, the counts are the current link/connection's: a
+	// rotation restarts them and the reader windows over the restart.
+	DlExpected, DlDirect, DlRecovered, DlMissing uint64
+	FecLoss                                      float64 // FEC source loss estimate (datagrams only)
+	StreamLoss                                   float64
 	// The application's bytes that have gone into the tunnel and come out of it
 	// since the client started, across every session it has had.
 	BytesUp, BytesDown uint64
@@ -2008,8 +2033,12 @@ func (c *Client) Stats() Stats {
 	}
 	delivered, recovered := l.Delivery()
 	fecDelivered, fecRecovered := l.FecDelivery()
-	streamLost, streamRebuilt, streamLoss := c.streamCounters()
+	streamLost, streamRebuilt, streamLoss, sDlDirect, sDlRecovered, sDlMissing := c.streamCounters()
 	recovered += streamRebuilt
+	lDlDirect, lDlRecovered, lDlMissing := l.Downlink()
+	dlDirect := sDlDirect + lDlDirect
+	dlRecovered := sDlRecovered + lDlRecovered
+	dlMissing := sDlMissing + lDlMissing
 	loss, known := l.RecvLoss()
 	if !known {
 		// No wire sample yet: the stream layer's sender-side loss if it
@@ -2034,6 +2063,10 @@ func (c *Client) Stats() Stats {
 		StreamLoss:    streamLoss,
 		FecDelivered:  fecDelivered,
 		FecRecovered:  fecRecovered,
+		DlExpected:    dlDirect + dlRecovered + dlMissing,
+		DlDirect:      dlDirect,
+		DlRecovered:   dlRecovered,
+		DlMissing:     dlMissing,
 		FecLoss:       l.Loss(),
 		BytesUp:       c.up.Load(),
 		BytesDown:     c.down.Load(),
@@ -2341,6 +2374,7 @@ func (c *Client) handshake() error {
 	c.mu.Lock()
 	old, oldLink := c.tun, c.link
 	c.tun, c.link, c.lastHS, c.lastRX = tun, l, now, now
+	c.peerHARQState.Store(0) // new session: log its FECCFG HARQ announcement afresh
 	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxW, c.calFakeTCP
 	c.mu.Unlock()
 	if old != nil {
@@ -2448,11 +2482,30 @@ func (c *Client) failoverLoop(ctx context.Context) {
 	}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var lastTickWall int64 // unix nanoseconds, wall clock
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			// A tick gap far past the 1s period means the process was
+			// frozen (Doze/screen off; nothing ran, nothing woke it).
+			// On resume, probe the stream data plane at once instead of
+			// letting the first app discover a zombie connection: the
+			// control plane can look healthy (paths RTT, FEC, ACKs)
+			// while no stream byte comes down. The gap is measured on
+			// the wall clock: the monotonic clock pauses while the
+			// device is suspended, so a monotonic gap would read ~1s
+			// after a whole night asleep. A wall-clock step (NTP) can
+			// false-trigger one check; past streamIdle it rotates the
+			// token first, and only a failed fresh-token probe asks
+			// the app to rebuild the core.
+			nowWall := time.Now().UnixNano()
+			if lastTickWall != 0 && shouldProbeAfterGap(time.Unix(0, lastTickWall), time.Unix(0, nowWall)) {
+				rotateFirst := rotateFirstAfterGap(time.Unix(0, lastTickWall), time.Unix(0, nowWall))
+				go c.probeStreams(fmt.Sprintf("休眠间隔%s后唤醒", time.Duration(nowWall-lastTickWall).Round(time.Second)), rotateFirst)
+			}
+			lastTickWall = nowWall
 			c.mu.Lock()
 			rx, tx, idx := c.lastRX, c.lastTX, c.serverIdx
 			c.mu.Unlock()
@@ -2691,6 +2744,20 @@ func (c *Client) pumpWire(ctx context.Context) {
 			case link.EventFecCfg:
 				l.SetRedundancy(ev.Redundancy) // server's loss feedback for our egress
 				l.SetEgressLoss(ev.LossPPM)
+				// One line when the server's HARQ announcement first arrives
+				// (and if it ever changes), so a HARQ counter stuck at zero
+				// can be told apart from a server that never offered HARQ.
+				state := int32(1)
+				if ev.PeerHARQ {
+					state = 2
+				}
+				if c.peerHARQState.Swap(state) != state {
+					if ev.PeerHARQ {
+						c.cfg.logf("fec: peerHARQ=true 服务端支持 HARQ 后补偿 (FECCFG 已宣布, 会应答 NACK)")
+					} else {
+						c.cfg.logf("fec: peerHARQ=false 服务端未宣布 HARQ 后补偿 (FECCFG 无 HARQ 标志, 本端不会发 NACK)")
+					}
+				}
 			case link.EventNack:
 				for _, w := range l.AnswerNack(ev.Nacks) {
 					if _, err := tun.Write(w); err != nil {

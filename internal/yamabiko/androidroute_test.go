@@ -930,3 +930,57 @@ func TestAndroidSmartDnsFailure(t *testing.T) {
 		t.Fatal("smart off tripped smart-dns-failed")
 	}
 }
+
+func tcp6Packet(src, dst string, sport, dport uint16, flags byte) []byte {
+	t := make([]byte, 20)
+	binary.BigEndian.PutUint16(t[0:], sport)
+	binary.BigEndian.PutUint16(t[2:], dport)
+	t[12] = 5 << 4
+	t[13] = flags
+	return ipv6Packet(6, src, dst, t)
+}
+
+// IPv6 direct orphans get the same reset as IPv4: after a core rebuild
+// a pooled IPv6 socket's next packet must not be injected into a
+// netstack that never saw its SYN. A connection begun here (SYN first)
+// is injected as before, private and public-direct alike.
+func TestAndroidOrphanTCP6DirectReset(t *testing.T) {
+	r, direct, back := testRouter(androidSplit, true)
+	// Private IPv6 goes direct even with block on: orphan ACK reset.
+	if r.RouteOutbound(tcp6Packet("fd00::2", "fd00::9", 42000, 443, tcpACK)) {
+		t.Fatal("v6 orphan tunnelled")
+	}
+	if len(direct.pkts) != 0 || len(*back) != 1 || (*back)[0][53]&tcpRST == 0 {
+		t.Fatalf("v6 private orphan: direct %d back %d, want 0 and 1 RST", len(direct.pkts), len(*back))
+	}
+	// Retransmit reset too; fresh SYN on the tuple injected, then ACK.
+	if r.RouteOutbound(tcp6Packet("fd00::2", "fd00::9", 42000, 443, tcpACK)) || len(*back) != 2 {
+		t.Fatal("v6 orphan retransmit not reset")
+	}
+	if r.RouteOutbound(tcp6Packet("fd00::2", "fd00::9", 42000, 443, tcpSYN)) ||
+		r.RouteOutbound(tcp6Packet("fd00::2", "fd00::9", 42000, 443, tcpACK)) {
+		t.Fatal("live v6 direct connection tunnelled")
+	}
+	if len(direct.pkts) != 2 || len(*back) != 2 {
+		t.Fatalf("live v6: direct %d resets %d, want 2 and 2", len(direct.pkts), len(*back))
+	}
+	// Orphan RST is never answered.
+	if r.RouteOutbound(tcp6Packet("fd00::2", "fd00::10", 42001, 443, tcpRST|tcpACK)) || len(*back) != 2 {
+		t.Fatal("v6 orphan RST was answered")
+	}
+	// Direct mode, public IPv6: orphan reset, live connection injected.
+	r2, direct2, back2 := testRouter(androidDirect, false)
+	if r2.RouteOutbound(tcp6Packet("2001:db8::2", "2001:db8::9", 42002, 443, tcpACK)) {
+		t.Fatal("v6 direct-mode orphan tunnelled")
+	}
+	if len(direct2.pkts) != 0 || len(*back2) != 1 || (*back2)[0][53]&tcpRST == 0 {
+		t.Fatalf("v6 direct-mode orphan: direct %d back %d, want 0 and 1 RST", len(direct2.pkts), len(*back2))
+	}
+	if r2.RouteOutbound(tcp6Packet("2001:db8::2", "2001:db8::9", 42003, 443, tcpSYN)) ||
+		r2.RouteOutbound(tcp6Packet("2001:db8::2", "2001:db8::9", 42003, 443, tcpACK)) {
+		t.Fatal("live v6 direct-mode connection tunnelled")
+	}
+	if len(direct2.pkts) != 2 {
+		t.Fatalf("live v6 direct-mode: direct %d, want 2", len(direct2.pkts))
+	}
+}

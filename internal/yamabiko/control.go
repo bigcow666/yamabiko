@@ -5,6 +5,8 @@ package yamabiko
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -129,37 +131,15 @@ func pathsJSON(paths []link.PathStat) []map[string]any {
 // It returns a stop func. The listener is bound synchronously so a bad addr
 // fails fast. quit, when there is one, ends yamabiko as an interrupt would
 // (POST /quit): the panel has no other way to stop a core it started with
-// rights it does not have itself.
-func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) (func(), error) {
+// rights it does not have itself. token, when non-empty (the Android runs,
+// where loopback is shared with every other application), is required as
+// "Authorization: Bearer <token>" on every endpoint, /healthz included;
+// empty keeps the desktop panel's behaviour, localGuard alone.
+func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func(), token string) (func(), error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{
-		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("yamabiko: control server stopped: %v", err)
-		}
-	}()
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}, nil
-}
-
-// newControl is the control plane without its listener: what answers the
-// requests. A run with no address to listen on -- inside a phone's VPN
-// service, where another application could reach a local port -- asks it
-// directly (Tunnel.Control).
-func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) http.Handler {
 	var configMu sync.Mutex // serializes config read-modify-write operations
 	status := func() map[string]any {
 		i := cli.ActiveServer()
@@ -431,6 +411,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				return
 			}
 			pw := existing.Str("password", "") // the form never carries the secret
+			f.controlToken = existing.Str("control-token", "")
 			toml := composeTOML(f, pw)
 			d, err := conf.Parse([]byte(toml))
 			if err != nil {
@@ -784,7 +765,24 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 	})
 
-	return localGuard(mux)
+	srv := &http.Server{
+		Handler:           localGuard(tokenGuard(mux, token)),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("yamabiko: control server stopped: %v", err)
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
 }
 
 func decodeJSONStrict(b []byte, dst any) error {
@@ -801,6 +799,44 @@ func decodeJSONStrict(b []byte, dst any) error {
 		return err
 	}
 	return nil
+}
+
+// tokenGuard requires the control token as a Bearer credential on every
+// endpoint when one is configured. Loopback alone does not say which
+// local application is calling — on Android every application can reach
+// 127.0.0.1 — so the app that started the core proves itself with the
+// random token it wrote into the configuration (control-token). An empty
+// token disables the check: the desktop panel and configurations written
+// before the token existed behave as they always have, localGuard alone.
+func tokenGuard(h http.Handler, token string) http.Handler {
+	if token == "" {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !bearerMatches(r.Header.Get("Authorization"), token) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// bearerMatches reports whether an Authorization header carries exactly
+// "Bearer <token>" (scheme case-insensitive). Both sides are hashed
+// first so the constant-time compare leaks neither length nor prefix.
+func bearerMatches(header, token string) bool {
+	scheme, presented, ok := strings.Cut(strings.TrimSpace(header), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
+	}
+	presented = strings.TrimSpace(presented)
+	if presented == "" || strings.ContainsAny(presented, " \t") {
+		return false
+	}
+	a := sha256.Sum256([]byte(presented))
+	b := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 // localGuard restricts the control plane to local callers. The privileged API

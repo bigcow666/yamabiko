@@ -10,8 +10,39 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 	"github.com/AFK-in-RL/tsubasa/internal/frame"
 )
+
+// minRTTFreshFor is how long a path's minimum-RTT sample stays presentable
+// (the estimator's own window). Older than that by the wall clock — the
+// monotonic clock pauses in suspend, so it cannot judge this — the figure
+// is stale, not current: paths report measuring and Stats reports zero
+// rather than a pre-freeze number dressed as live latency.
+const minRTTFreshFor = 10 * time.Second
+
+// minPlausibleRTT is the floor for a presentable round trip. A sample under
+// it is a freeze artifact (the monotonic clock stood still while the report
+// crossed), not a tunnel that answers in single-digit milliseconds: display
+// and stats report it as unmeasured (0 / "measuring") rather than dressing
+// it up as live latency. Scheduling keeps the raw figure; only what is
+// shown is filtered.
+const minPlausibleRTT = 10 * time.Millisecond
+
+func plausibleRTT(r time.Duration) time.Duration {
+	if r < minPlausibleRTT {
+		return 0
+	}
+	return r
+}
+
+func freshMinRTT(est *cc.Estimator, now time.Time) time.Duration {
+	at := est.MinRTTSampledAt()
+	if at.IsZero() || now.Round(0).Sub(at.Round(0)) > minRTTFreshFor {
+		return 0
+	}
+	return est.MinRTT()
+}
 
 // Several paths under one session.
 //
@@ -336,7 +367,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 		if !ps.send[i].open {
 			continue
 		}
-		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), rtt: l.paths[i].est.MinRTT()}
+		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), rtt: freshMinRTT(l.paths[i].est, now)}
 		c.loss, c.known = l.paths[i].est.Loss()
 		c.n = l.paths[i].est.LossSamples()
 		c.known = c.known && c.n >= joinSamples
@@ -438,7 +469,7 @@ func (l *Link) Paths() []PathStat {
 		if !ps.send[i].open {
 			continue
 		}
-		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), MinRTT: l.paths[i].est.MinRTT(), Sent: ps.send[i].sent.Load()}
+		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), MinRTT: plausibleRTT(freshMinRTT(l.paths[i].est, now)), Sent: ps.send[i].sent.Load()}
 		st.Loss, st.Known = l.paths[i].est.Loss()
 		st.LossSamples = l.paths[i].est.LossSamples()
 		st.Active = isActive(active, uint8(i))

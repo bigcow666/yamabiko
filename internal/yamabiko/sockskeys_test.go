@@ -24,7 +24,7 @@ func TestControlManagesDeviceKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfg, nil, nil, nil, nil)
+	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfg, nil, nil, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
